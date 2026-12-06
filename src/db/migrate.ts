@@ -38,7 +38,7 @@ export async function runMigrations(db: Db, dir = "migrations"): Promise<void> {
 // ─── Standalone entry-point ───────────────────────────────────────────────────
 // Run with: tsx src/db/migrate.ts
 // Or via:   npm run migrate
-if (import.meta.url === new URL(import.meta.url).href) {
+if (typeof import.meta.url !== "undefined" && import.meta.url === new URL(import.meta.url).href) {
   const url = process.env.DATABASE_URL;
   if (!url) {
     console.error("DATABASE_URL environment variable is not set");
