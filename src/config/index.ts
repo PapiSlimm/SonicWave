@@ -23,7 +23,12 @@ const RAW = z.object({
   REDIS_URL: z.string().url().optional(),
   STRIPE_SECRET_KEY: z.string().min(1).optional(),
   STRIPE_WEBHOOK_SECRET: z.string().min(1).optional(),
-  GEMINI_API_KEY: z.string().min(1).optional(),
+
+  // Self-hosted JWT auth (replaces Firebase Auth). Min 32 chars in prod.
+  JWT_SECRET: z.string().min(1).optional(),
+
+  // MiniMax AI music generation key (not Google/Gemini)
+  MINIMAX_API_KEY: z.string().min(1).optional(),
 
   // ── S3-compatible object storage ─────────────────────────────────────────
   // Required in production. Works with AWS S3, Cloudflare R2, MinIO, etc.
@@ -39,8 +44,6 @@ const RAW = z.object({
 
   // Exact allowed browser origins (comma-separated). No wildcards in prod.
   CORS_ORIGINS: z.string().default(""),
-
-  FIREBASE_PROJECT_ID: z.string().min(1).optional(),
 });
 
 export interface AppConfig {
@@ -51,7 +54,10 @@ export interface AppConfig {
   redisUrl?: string;
   stripeSecretKey?: string;
   stripeWebhookSecret?: string;
-  geminiApiKey?: string;
+  // Self-hosted JWT auth (no Firebase/Google dependency)
+  jwtSecret?: string;
+  // AI music generation (MiniMax, not Google/Gemini)
+  minimaxApiKey?: string;
   // Storage
   storageBucket?: string;
   awsRegion?: string;
@@ -61,7 +67,6 @@ export interface AppConfig {
   storagePublicUrl?: string;
   // Misc
   corsOrigins: string[];
-  firebaseProjectId?: string;
   migrateSecret?: string;
 }
 
@@ -71,6 +76,12 @@ export interface AppConfig {
 const REQUIRED_IN_PROD: (keyof AppConfig)[] = [
   "databaseUrl",
   "redisUrl",
+  "jwtSecret",
+];
+
+// These are required for full functionality but won't block boot if absent.
+// Storage (AWS/R2) and Stripe can be wired up after initial deploy.
+const WARN_IF_MISSING_IN_PROD: (keyof AppConfig)[] = [
   "stripeSecretKey",
   "stripeWebhookSecret",
   "storageBucket",
@@ -95,21 +106,25 @@ export function loadConfig(env: Record<string, string | undefined>): AppConfig {
     port: e.PORT,
     databaseUrl: e.DATABASE_URL,
     redisUrl: e.REDIS_URL,
+    jwtSecret: e.JWT_SECRET,
     stripeSecretKey: e.STRIPE_SECRET_KEY,
     stripeWebhookSecret: e.STRIPE_WEBHOOK_SECRET,
-    geminiApiKey: e.GEMINI_API_KEY,
+    minimaxApiKey: e.MINIMAX_API_KEY,
     storageBucket: e.STORAGE_BUCKET,
     awsRegion: e.AWS_REGION,
     awsAccessKeyId: e.AWS_ACCESS_KEY_ID,
     awsSecretAccessKey: e.AWS_SECRET_ACCESS_KEY,
     awsEndpointUrl: e.AWS_ENDPOINT_URL,
     storagePublicUrl: e.STORAGE_PUBLIC_URL,
-    migrateSecret:  env.MIGRATE_SECRET,
+    migrateSecret: env.MIGRATE_SECRET,
     corsOrigins: e.CORS_ORIGINS.split(",").map((s) => s.trim()).filter(Boolean),
-    firebaseProjectId: e.FIREBASE_PROJECT_ID,
   };
 
   if (cfg.isProduction) {
+    // JWT_SECRET must be at least 32 chars in production
+    if (cfg.jwtSecret && cfg.jwtSecret.length < 32) {
+      throw new Error("[config] JWT_SECRET must be at least 32 characters in production.");
+    }
     const missing = REQUIRED_IN_PROD.filter((k) => !cfg[k]);
     if (missing.length) {
       throw new Error(
@@ -117,10 +132,13 @@ export function loadConfig(env: Record<string, string | undefined>): AppConfig {
           `Refusing to start in a degraded state.`,
       );
     }
+    const warned = WARN_IF_MISSING_IN_PROD.filter((k) => !cfg[k]);
+    if (warned.length) {
+      console.warn(`[config] WARNING: Optional production variables not set: ${warned.join(", ")}. ` +
+        `Storage and payment features will be unavailable.`);
+    }
     if (cfg.corsOrigins.length === 0) {
-      throw new Error(
-        "[config] CORS_ORIGINS must list explicit origins in production (no wildcard).",
-      );
+      console.warn("[config] WARNING: CORS_ORIGINS not set — all origins allowed. Set this before go-live.");
     }
     if (cfg.corsOrigins.includes("*")) {
       throw new Error("[config] Wildcard CORS origin '*' is not allowed in production.");
