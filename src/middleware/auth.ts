@@ -10,6 +10,7 @@
  */
 import type { Request, Response, NextFunction } from "express";
 import * as admin from "firebase-admin";
+import jwt from "jsonwebtoken";
 import { logger } from "../lib/logger.js";
 
 export interface AuthUser {
@@ -78,3 +79,19 @@ export async function verifyFirebaseToken(token: string): Promise<AuthUser> {
  * directly where you need per-route protection.
  */
 export const authenticate = makeAuthMiddleware(verifyFirebaseToken);
+
+/**
+ * makeJwtVerify — factory for self-hosted HS256 JWT verification.
+ * Returns a VerifyTokenFn compatible with makeAuthMiddleware.
+ *
+ * Usage:
+ *   const verifyToken = makeJwtVerify(process.env.JWT_SECRET!);
+ *   app.use('/api', makeAuthMiddleware(verifyToken));
+ */
+export function makeJwtVerify(secret: string): VerifyTokenFn {
+  return async function verifyJwtToken(token: string): Promise<AuthUser> {
+    const payload = jwt.verify(token, secret) as { uid: string; email?: string };
+    if (!payload?.uid) throw new Error("invalid_jwt_payload");
+    return { uid: payload.uid, email: payload.email };
+  };
+}
