@@ -2,10 +2,13 @@
  * AI Music Generation for the SonicWave DAW (MiniMax Music 3.0, 2026-09).
  *
  * POST /api/ai/generate-track
- *   Auth: Firebase bearer token (same identity the collab gateway trusts).
+ *   Auth: JWT bearer token (self-hosted, no Firebase dependency).
  *   Body: { projectId?, style, lyrics?, instrumental? }
+ *   - Checks the caller's plan quota (PLAN_LIMITS.aiGenerationsPerMonth) using
+ *     the ai_generation_usage table before spending any API credits.
  *   - Calls MiniMax's hosted music API (model music-3.0).
  *   - Stores the MP3 in Postgres (generated_tracks).
+ *   - Logs usage to ai_generation_usage for future quota checks.
  *   - If projectId is given and the caller owns it or collaborates on it,
  *     appends the clip to the project's timeline state (project_states.state
  *     .tracks[]) so it appears in the DAW as a new track, and bumps version.
@@ -16,9 +19,12 @@
  *
  * Gated on MINIMAX_API_KEY. Missing/PENDING key -> 503 with a clear message,
  * never a crash. Fail-closed on auth.
+ *
+ * SW-015: plan-quota enforcement via ai_generation_usage table.
  */
 import { Router, type Request, type Response } from "express";
 import { randomUUID } from "crypto";
+import { PLAN_LIMITS, type Plan } from "../billing/webhookHandler.js";
 
 export interface MusicGenDeps {
   db: { query<T = any>(text: string, params?: any[]): Promise<{ rows: T[] }> };
@@ -26,6 +32,8 @@ export interface MusicGenDeps {
   getProjectOwner: (projectId: string) => Promise<string | null>;
   isCollaborator: (projectId: string, uid: string) => Promise<boolean>;
   logger: { info: (o: any, m?: string) => void; error: (o: any, m?: string) => void };
+  /** Look up the caller's current plan from the entitlements table. */
+  getUserPlan: (uid: string) => Promise<Plan>;
 }
 
 const MAX_STYLE = 2000;
@@ -52,6 +60,36 @@ export function createMusicGen(deps: MusicGenDeps): Router {
 
     const apiKey = process.env.MINIMAX_API_KEY;
     if (!apiKey || apiKey === "PENDING") return res.status(503).json({ error: "not_configured", message: "AI track generation is not configured yet (MINIMAX_API_KEY missing)" });
+
+    // ── SW-015: Quota enforcement ─────────────────────────────────────────────
+    // Check BEFORE project access and BEFORE spending API credits.
+    const plan = await deps.getUserPlan(user.uid);
+    const limit = PLAN_LIMITS[plan].aiGenerationsPerMonth;
+    if (limit !== null) {
+      // Count generations this calendar month.
+      const { rows: [usageRow] } = await deps.db.query<{ cnt: string }>(
+        `SELECT COUNT(*)::text AS cnt
+           FROM ai_generation_usage
+          WHERE user_id = $1
+            AND status = 'success'
+            AND created_at >= date_trunc('month', now())`,
+        [user.uid]
+      );
+      const used = parseInt(usageRow?.cnt ?? "0", 10);
+      if (used >= limit) {
+        const planLabel = plan === "FREE"
+          ? "upgrade to a paid plan"
+          : `upgrade from ${plan} to access more generations`;
+        return res.status(403).json({
+          error: "quota_exceeded",
+          plan,
+          used,
+          limit,
+          message: `You've used all ${limit} AI generation${limit === 1 ? "" : "s"} available on your ${plan} plan this month. Please ${planLabel}.`,
+        });
+      }
+    }
+    // ─────────────────────────────────────────────────────────────────────────
 
     // Project access check BEFORE burning API credits.
     if (projectId) {
@@ -100,6 +138,16 @@ export function createMusicGen(deps: MusicGenDeps): Router {
        VALUES ($1, $2, $3, $4, $5, $6, 'audio/mpeg', $7, $8)`,
       [id, projectId || null, user.uid, title, String(style).slice(0, MAX_STYLE), !!instrumental, bytes, durationMs]
     );
+
+    // SW-015: record successful generation for quota counting.
+    await deps.db.query(
+      `INSERT INTO ai_generation_usage (id, user_id, track_id, project_id, status)
+       VALUES ($1, $2, $3, $4, 'success')`,
+      [randomUUID(), user.uid, id, projectId || null]
+    ).catch((e: any) => {
+      // Non-fatal: generation succeeded; quota table update failure must not roll it back.
+      deps.logger.error({ err: e?.message }, "ai_generation_usage insert failed (non-fatal)");
+    });
 
     const audioUrl = `/api/ai/audio/${id}`;
     let addedToProject = false;

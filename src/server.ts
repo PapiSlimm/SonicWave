@@ -1,15 +1,16 @@
 /**
  * SonicWave — production server bootstrap.
  *
+ * Auth:    Self-hosted JWT (jsonwebtoken + bcrypt) — no Firebase/Google dependency.
  * Storage: S3-compatible via createS3StorageFromEnv() — works with AWS S3,
- * Cloudflare R2 (set AWS_ENDPOINT_URL), or MinIO. No GCS dependency.
+ *          Cloudflare R2 (set AWS_ENDPOINT_URL), or MinIO. No GCS dependency.
+ * AI:      MiniMax music generation (MINIMAX_API_KEY) — no Gemini/Google AI.
  */
 import express from "express";
 import { createServer } from "http";
 import { Server } from "socket.io";
 import { createAdapter } from "@socket.io/redis-adapter";
 import IORedis from "ioredis";
-import admin from "firebase-admin";
 import Stripe from "stripe";
 import { Queue } from "bullmq";
 import { logger } from "./lib/logger.ts";
@@ -19,11 +20,13 @@ import { runMigrations } from "./db/migrate.ts";
 import { checkReady, checkLive } from "./http/health.ts";
 import { createRoutes } from "./http/routes.ts";
 import { initCollaborationGateway } from "./realtime/wsServer.ts";
-import { handleStripeEvent } from "./billing/webhookHandler.ts";
+import { handleStripeEvent, defaultPlanForPrice } from "./billing/webhookHandler.ts";
 import { createRenderWorker } from "./audio/renderWorker.ts";
 import { createS3StorageFromEnv } from "./storage/s3.ts";
 import { createFeedIntake } from "./ecosystem/v12-feed-intake.ts";
 import { createMusicGen } from "./ai/musicGen.ts";
+import { makeJwtVerify } from "./middleware/auth.ts";
+import { createAuthRoutes } from "./auth/authRoutes.ts";
 
 const config = loadConfig(process.env); // THROWS if misconfigured — intended.
 
@@ -33,15 +36,14 @@ async function main() {
   const redis    = new IORedis(config.redisUrl!, { maxRetriesPerRequest: null });
   const subRedis = redis.duplicate();
 
-  if (!admin.apps.length) {
-    admin.initializeApp({ projectId: config.firebaseProjectId });
+  // ── Self-hosted JWT auth (no Firebase/Google) ───────────────────────────────
+  const jwtSecret = config.jwtSecret ?? process.env.JWT_SECRET;
+  if (!jwtSecret) {
+    throw new Error("[server] JWT_SECRET is not set. Add it to your environment variables.");
   }
-  const stripe = config.stripeSecretKey ? new Stripe(config.stripeSecretKey) : undefined;
+  const verifyToken = makeJwtVerify(jwtSecret);
 
-  const verifyToken = async (token: string) => {
-    const d = await admin.auth().verifyIdToken(token);
-    return { uid: d.uid, email: d.email };
-  };
+  const stripe = config.stripeSecretKey ? new Stripe(config.stripeSecretKey) : undefined;
 
   const app        = express();
   const httpServer = createServer(app);
@@ -76,10 +78,8 @@ async function main() {
       const store = makeWebhookStore(db);
       await handleStripeEvent(event as any, {
         ...store,
-        planForPrice: (priceId) =>
-          priceId.includes("label")      ? "ENTERPRISE" :
-          priceId.includes("pro")        ? "PRO"        :
-          priceId.includes("creator")    ? "PRO"        : "FREE",
+        // SW-014/SW-015: use the canonical price-ID → plan map (no more hardcoded fragments).
+        planForPrice: (priceId, nickname) => defaultPlanForPrice(priceId, nickname),
         logger,
       });
       res.json({ received: true });
@@ -93,6 +93,9 @@ async function main() {
   app.use("/api/ecosystem/feed", createFeedIntake({ serviceId: "sonicwave" }));
 
   app.use(express.json({ limit: "2mb" }));
+
+  // ── Auth routes (register / login / me — no Google dependency) ─────────────
+  app.use("/api/auth", createAuthRoutes({ db, jwtSecret, logger }));
 
   app.get("/", (_req, res) => res.json({
     service:  "SonicWave API",
@@ -134,6 +137,16 @@ async function main() {
     getProjectOwner: authz.getProjectOwner,
     isCollaborator:  authz.isCollaborator,
     logger,
+    // SW-015: resolve the user's current plan from the entitlements table.
+    getUserPlan: async (uid) => {
+      const { rows: [ent] } = await db.query<{ plan: string }>(
+        "SELECT plan FROM entitlements WHERE user_id = $1",
+        [uid],
+      );
+      // If no entitlement row exists the user has never subscribed — treat as FREE.
+      const p = ent?.plan ?? "FREE";
+      return p as import("./billing/webhookHandler.ts").Plan;
+    },
   }));
 
   // ── Socket.IO ───────────────────────────────────────────────────────────────
@@ -180,8 +193,9 @@ async function main() {
     logger.info({ port: config.port, env: config.nodeEnv }, "SonicWave server listening");
     logger.info({
       routes:   "all wired",
+      auth:     "self-hosted JWT (no Firebase)",
       stripe:   !!stripe,
-      minimax:  !!(process.env.MINIMAX_API_KEY && process.env.MINIMAX_API_KEY !== "PENDING"),
+      minimax:  !!(config.minimaxApiKey && config.minimaxApiKey !== "PENDING"),
       storage:  "s3-compatible",
       corsOrigins: config.corsOrigins,
     }, "Service ready");
