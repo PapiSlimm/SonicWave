@@ -26,9 +26,13 @@ export async function createDb(databaseUrl: string): Promise<Db> {
     // localhost) connect without TLS - the VPC encrypts transit and Cloud SQL's
     // server cert is not publicly trusted, so forcing strict TLS fails every
     // query. Public hosts still require real TLS (never rejectUnauthorized:false).
+    // TLS policy (2026-12): Render internal Postgres hostnames (dpg-*) use
+    // self-signed certs on the private network; rejectUnauthorized must be false.
     ssl: /@(localhost|127\.|10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.)/.test(databaseUrl)
       ? undefined
-      : { rejectUnauthorized: true },
+      : /@dpg-/.test(databaseUrl)
+        ? { rejectUnauthorized: false }
+        : { rejectUnauthorized: true },
   });
   const facade: Db & { __pool: PgPool } = {
     __pool: pool,
