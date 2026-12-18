@@ -48,6 +48,15 @@ async function main() {
   const app        = express();
   const httpServer = createServer(app);
 
+  // ── Waitlist is public: open CORS for this one path, ahead of the allow-list ─
+  app.use("/api/v1/waitlist", (req, res, next) => {
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Access-Control-Allow-Methods", "POST,OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+    if (req.method === "OPTIONS") return res.sendStatus(204);
+    next();
+  });
+
   // ── CORS ────────────────────────────────────────────────────────────────────
   app.use((req, res, next) => {
     const origin = req.headers.origin ?? "";
@@ -93,6 +102,25 @@ async function main() {
   app.use("/api/ecosystem/feed", createFeedIntake({ serviceId: "sonicwave" }));
 
   app.use(express.json({ limit: "2mb" }));
+
+  // ── Launch-page waitlist (public, idempotent per email) ─────────────────────
+  app.post("/api/v1/waitlist", async (req, res) => {
+    const email = String(req.body?.email ?? "").trim().toLowerCase();
+    if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) {
+      return res.status(400).json({ error: "invalid_email" });
+    }
+    const source = String(req.body?.source ?? "launch-page").slice(0, 40);
+    try {
+      await db.query(
+        "INSERT INTO waitlist (email, source) VALUES ($1, $2) ON CONFLICT (email) DO NOTHING",
+        [email, source],
+      );
+      res.status(201).json({ ok: true });
+    } catch (err: any) {
+      logger.error({ err: err?.message }, "waitlist insert failed");
+      res.status(500).json({ error: "server_error" });
+    }
+  });
 
   // ── Auth routes (register / login / me — no Google dependency) ─────────────
   app.use("/api/auth", createAuthRoutes({ db, jwtSecret, logger }));
