@@ -18,6 +18,14 @@
  * generator: `startMs`) into the single schema renderCommand.ts consumes.
  */
 import type { ProjectMix, Track, Clip } from "./renderCommand.ts";
+import { MIDI_SOURCE, validatePattern, patternDuration, patternWork, type MidiPattern } from "../../studio/synth.js";
+
+/** Whole-project synthesis budget for embedded MIDI (render CPU is bounded). */
+export function midiBudgetOk(patterns: MidiPattern[]): boolean {
+  let notes = 0, seconds = 0, work = 0;
+  for (const p of patterns) { notes += p.notes.length; seconds += patternDuration(p); work += patternWork(p); }
+  return notes <= 512 && seconds <= 300 && work <= 240;
+}
 
 export interface MixPolicy {
   /** Project owner + accepted collaborators. */
@@ -100,10 +108,30 @@ const ALLOWED_RATES = new Set([44100, 48000, 88200, 96000]);
 export function buildProjectMix(state: unknown, policy: MixPolicy): ProjectMix {
   const s = (state ?? {}) as any;
   const tracks: Track[] = [];
+  const midiPatterns: MidiPattern[] = [];
 
   for (const [ti, t] of tracksOf(state).entries()) {
     const clips: Clip[] = [];
     for (const [ci, c] of clipsOf(t).entries()) {
+      // Embedded MIDI: the pattern travels inside the project and is synthesised at
+      // render time. It needs a well-formed source id and a valid, bounded pattern.
+      if (c?.midi !== undefined || (typeof c?.src === "string" && MIDI_SOURCE.test(c.src))) {
+        if (typeof c?.src !== "string" || !MIDI_SOURCE.test(c.src) || c.midi === undefined) throw new MediaOwnershipError(String(c?.src ?? ""));
+        let pattern: MidiPattern;
+        try { pattern = validatePattern(c.midi); } catch { throw new MediaOwnershipError(c.src); }
+        midiPatterns.push(pattern);
+        const start = typeof c?.startTime === "number" ? c.startTime : typeof c?.startMs === "number" ? c.startMs / 1000 : 0;
+        clips.push({
+          id: String(c?.id ?? `clip_${ti}_${ci}`),
+          src: c.src.toLowerCase(),
+          midi: pattern,
+          startTime: clamp(num(start, 0), 0, 3600),
+          sourceOffsetSec: clamp(num(c?.sourceOffsetSec, 0), 0, 3600),
+          ...(typeof c?.durationSec === "number" && Number.isFinite(c.durationSec) && c.durationSec > 0
+            ? { durationSec: clamp(c.durationSec, 0.01, 3600) } : {}),
+        });
+        continue;
+      }
       const ref = classifyClipSource(c?.src, policy);
       if (!ref) throw new MediaOwnershipError(String(c?.src ?? ""));
       // `startTime` (seconds) is canonical; the AI generator historically wrote `startMs`.
@@ -134,6 +162,7 @@ export function buildProjectMix(state: unknown, policy: MixPolicy): ProjectMix {
     });
   }
 
+  if (!midiBudgetOk(midiPatterns)) throw new MediaOwnershipError("midi budget");
   const rate = num(s.sampleRate, 48000);
   return {
     tracks,

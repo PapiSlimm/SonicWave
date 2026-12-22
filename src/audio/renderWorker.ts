@@ -11,6 +11,8 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { buildMixArgs, type ProjectMix } from "./renderCommand.ts";
+import { midiWav } from "../../studio/synth.js";
+import { randomUUID } from "node:crypto";
 
 export interface StoragePort {
   /** Fetch a stored asset to a local temp path (returns the local path). */
@@ -65,7 +67,15 @@ export async function runRender(
     for (const track of mix.tracks) {
       if (track.muted || (soloed && !track.solo)) continue;
       for (const clip of track.clips) {
-        clip.src = await deps.storage.fetchToLocal(clip.src);
+        if (clip.midi) {
+          // Embedded MIDI is synthesised locally from the validated pattern (same
+          // PCM the browser plays). Never fetched, so it needs no media grant.
+          const target = path.join(workDir, randomUUID() + ".wav");
+          await fs.writeFile(target, midiWav(clip.midi));
+          clip.src = target;
+        } else {
+          clip.src = await deps.storage.fetchToLocal(clip.src);
+        }
         totalBytes += (await fs.stat(clip.src)).size;
         if (totalBytes > 1024 ** 3) throw new Error("Render exceeds input byte budget");
       }

@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 /**
  * Real audio render — the fix for the simulated worker + "WAV data would be
  * here" download placeholder.
@@ -8,12 +9,15 @@
  * unit-tested without spawning ffmpeg. The worker (renderWorker.ts) runs it.
  */
 
+import type { MidiPattern } from "../../studio/synth.js";
+
 export interface Clip {
   id: string;
   src: string; // absolute path or storage-fetched local path
   startTime: number; // seconds
   sourceOffsetSec?:number;
   durationSec?:number;
+  midi?:MidiPattern;
 }
 export interface Track {
   id: string;
@@ -44,6 +48,22 @@ export interface MixPlan {
  *  - applies master gain and a limiter, and
  *  - writes a 24-bit WAV at the target sample rate.
  */
+let limiterLatency: boolean | undefined;
+export function limiterLatencySupported(): boolean {
+  if (limiterLatency !== undefined) return limiterLatency;
+  const forced = process.env.SW_LIMITER_LATENCY;
+  if (forced === "0" || forced === "1") return (limiterLatency = forced === "1");
+  try {
+    const out = execFileSync(process.env.FFMPEG_PATH || "ffmpeg", ["-hide_banner", "-h", "filter=alimiter"], {
+      encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 5000,
+    });
+    limiterLatency = /\blatency\b/.test(out);
+  } catch {
+    limiterLatency = true; // no ffmpeg to probe (unit tests of the command string): assume current
+  }
+  return limiterLatency;
+}
+
 export function buildMixArgs(project: ProjectMix, outputPath: string): MixPlan {
   const sampleRate = project.sampleRate ?? 48000;
   const masterGainDb = project.masterGainDb ?? 0;
@@ -68,7 +88,8 @@ export function buildMixArgs(project: ProjectMix, outputPath: string): MixPlan {
       if (offset>0||clip.durationSec!==undefined) {
         chain.push(`atrim=start=${offset}${clip.durationSec===undefined?"":":duration="+clip.durationSec}`,"asetpts=PTS-STARTPTS");
       }
-      chain.push("aformat=channel_layouts=stereo");
+      if(clip.midi)chain.push("pan=stereo|c0=c0|c1=c0");
+      else chain.push("aformat=channel_layouts=stereo");
       const pan=track.pan??0;
       if(pan!==0)chain.push(`pan=stereo|c0=${Math.min(1,1-pan)}*c0|c1=${Math.min(1,1+pan)}*c1`);
       if (delayMs > 0) chain.push(`adelay=${delayMs}:all=1`);
@@ -92,7 +113,9 @@ export function buildMixArgs(project: ProjectMix, outputPath: string): MixPlan {
   const masterChain = [
     `amix=inputs=${mixLabels.length}:normalize=0`,
     ...(masterGainDb !== 0 ? [`volume=${masterGainDb}dB`] : []),
-    "alimiter=limit=0.98", // brickwall to prevent clipping
+    // Brickwall to prevent clipping. `latency=1` removes the look-ahead delay but only exists
+    // in newer ffmpeg builds, so it is used only when the installed ffmpeg advertises it.
+    limiterLatencySupported() ? "alimiter=limit=0.98:level=0:latency=1" : "alimiter=limit=0.98:level=0",
     `aresample=${sampleRate}`,
   ].join(",");
   const filtergraph = `${filters.join(";")};${mixLabels.join("")}${masterChain}[out]`;

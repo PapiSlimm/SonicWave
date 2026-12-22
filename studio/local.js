@@ -2,14 +2,20 @@ import {blank,newTrack,id} from './model.js';
 import {wavBytes} from './engine.js';
 const DB='sonicwave-studio-l1002';
 let connection;
-async function db(){if(!connection)connection=new Promise((resolve,reject)=>{const request=indexedDB.open(DB,1);request.onupgradeneeded=()=>{request.result.createObjectStore('assets');request.result.createObjectStore('projects');};request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);});return connection;}
+async function db(){if(!connection)connection=new Promise((resolve,reject)=>{const request=indexedDB.open(DB,2);request.onupgradeneeded=()=>{for(const store of ['assets','projects','drafts'])if(!request.result.objectStoreNames.contains(store))request.result.createObjectStore(store);};request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error);});return connection;}
 async function transact(store,mode,fn){const d=await db();return new Promise((resolve,reject)=>{const tx=d.transaction(store,mode);const req=fn(tx.objectStore(store));tx.oncomplete=()=>resolve(req.result);tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error);});}
 export const getAsset=key=>transact('assets','readonly',s=>s.get(key));
 export const putAsset=(key,blob)=>transact('assets','readwrite',s=>s.put(blob,key));
 export const getLocalProjects=()=>transact('projects','readonly',s=>s.getAll());
-export const putProject=entry=>transact('projects','readwrite',s=>s.put(entry,entry.id));
+export const getDraft=key=>transact('drafts','readonly',s=>s.get(key));
+export const putDraft=entry=>transact('drafts','readwrite',s=>s.put(entry,entry.id));
+export const getDrafts=()=>transact('drafts','readonly',s=>s.getAll());
+async function multi(stores,fn){const d=await db();return new Promise((resolve,reject)=>{const tx=d.transaction(stores,'readwrite');try{fn(tx);}catch(e){tx.abort();reject(e);}tx.oncomplete=()=>resolve();tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error||Error('Storage transaction aborted'));});}
+export const putProject=entry=>multi(['projects','drafts'],tx=>{tx.objectStore('projects').put(entry,entry.id);tx.objectStore('drafts').delete(entry.id);});
+export const restoreProject=(entry,assets)=>multi(['projects','assets'],tx=>{for(const [key,blob] of assets)tx.objectStore('assets').add(blob,key);tx.objectStore('projects').add(entry,entry.id);});
+
 export const getProject=id=>transact('projects','readonly',s=>s.get(id));
-export const deleteProject=id=>transact('projects','readwrite',s=>s.delete(id));
+export const deleteProject=id=>multi(['projects','drafts'],tx=>{tx.objectStore('projects').delete(id);tx.objectStore('drafts').delete(id);});
 const SR=24000;
 function noise(seed){let x=seed;return()=>{x=(x*1664525+1013904223)>>>0;return x/4294967296*2-1;};}
 export function demoAudio(ctx,kind){

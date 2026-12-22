@@ -7,9 +7,19 @@
  * stored in canonical form (`uploads/<uid>/<file>` or `/api/ai/audio/<id>`).
  */
 import { z } from "zod";
-import { classifyClipSource, type MixPolicy } from "./projectMix.ts";
+import { classifyClipSource, midiBudgetOk, type MixPolicy } from "./projectMix.ts";
+import { MIDI_SOURCE, validatePattern, patternDuration, type MidiPattern } from "../../studio/synth.js";
 
 const finite = z.number().finite();
+const midiNote = z.object({
+  pitch: z.number().int().min(24).max(96), step: z.number().int(), length: z.number().int(), velocity: z.number().int().min(1).max(127),
+});
+const midi = z.object({
+  instrument: z.enum(["keys", "bass", "pluck", "pad"]),
+  bpm: z.number().int().min(40).max(240),
+  steps: z.union([z.literal(16), z.literal(32), z.literal(64)]),
+  notes: z.array(midiNote).max(128),
+}).refine((p) => { try { validatePattern(p); return true; } catch { return false; } }, "invalid_midi");
 const clip = z.object({
   id: z.string().min(1).max(128),
   src: z.string().min(1).max(2048),
@@ -18,6 +28,7 @@ const clip = z.object({
   startMs: finite.min(0).max(3_600_000).optional(),
   sourceOffsetSec: finite.min(0).max(3600).optional(),
   durationSec: finite.min(0.01).max(3600).optional(),
+  midi: midi.optional(),
 });
 const track = z.object({
   id: z.string().min(1).max(128),
@@ -40,6 +51,24 @@ const schema = z.object({
   if (clips.length > 128) ctx.addIssue({ code: "custom", message: "too_many_clips" });
   if (new Set(p.tracks.map((t) => t.id)).size !== p.tracks.length) ctx.addIssue({ code: "custom", message: "duplicate_track_id" });
   if (new Set(clips.map((c) => c.id)).size !== clips.length) ctx.addIssue({ code: "custom", message: "duplicate_clip_id" });
+  // Embedded MIDI: source id and pattern must agree, one id = one pattern, trim inside the pattern,
+  // and the project-wide synthesis budget holds (the render worker synthesises every clip).
+  const bySrc = new Map<string, string>();
+  const used: MidiPattern[] = [];
+  for (const c of clips) {
+    const isMidiSrc = MIDI_SOURCE.test(c.src);
+    if (isMidiSrc !== !!c.midi) { ctx.addIssue({ code: "custom", message: "midi_source_mismatch" }); continue; }
+    if (!c.midi) continue;
+    let pat: MidiPattern;
+    try { pat = validatePattern(c.midi); } catch { ctx.addIssue({ code: "custom", message: "invalid_midi" }); continue; }
+    used.push(pat);
+    const key = c.src.toLowerCase(), val = JSON.stringify(pat);
+    if (bySrc.has(key) && bySrc.get(key) !== val) ctx.addIssue({ code: "custom", message: "midi_source_collision" });
+    bySrc.set(key, val);
+    if (c.durationSec === undefined || (c.sourceOffsetSec ?? 0) + c.durationSec > patternDuration(pat) + 0.001)
+      ctx.addIssue({ code: "custom", message: "midi_trim_out_of_range" });
+  }
+  if (!midiBudgetOk(used)) ctx.addIssue({ code: "custom", message: "midi_budget" });
   for (const c of clips) {
     const start = c.startTime ?? (c.startMs ?? 0) / 1000;
     if (start + (c.durationSec ?? 0) > 3600.001 || (c.sourceOffsetSec ?? 0) + (c.durationSec ?? 0) > 3600.001)
@@ -57,6 +86,7 @@ export function validateStudioState(raw: unknown, policy: MixPolicy): StudioStat
   const out = structuredClone(parsed.data) as any;
   for (const t of out.tracks) {
     for (const c of t.clips) {
+      if (c.midi) { c.src = c.src.toLowerCase(); c.midi = validatePattern(c.midi); if (c.startTime === undefined) c.startTime = (c.startMs ?? 0) / 1000; delete c.startMs; continue; }
       const ref = classifyClipSource(c.src, policy);
       if (!ref) return { ok: false, error: "ungranted_media" };
       c.src = ref.kind === "ai" ? `/api/ai/audio/${ref.id}` : ref.key;

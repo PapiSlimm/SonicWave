@@ -65,3 +65,11 @@ test("real ffmpeg render: solo keeps only the soloed track", async (t) => {
     assert.ok((await fs.stat(out)).size > 1000);
   } finally { await fs.rm(dir, { recursive: true, force: true }); }
 });
+
+test("limiter: latency flag only when the installed ffmpeg supports it (portable across ffmpeg 4.4 .. 6.x)", async () => {
+  const { limiterLatencySupported } = await import("../src/audio/renderCommand.ts");
+  const plan = buildMixArgs({ tracks: [{ id: "a", clips: [{ id: "1", src: "/a.wav", startTime: 0 }] }] }, "/tmp/o.wav");
+  const f = fg(plan);
+  assert.equal(/alimiter=limit=0\.98:level=0:latency=1/.test(f), limiterLatencySupported());
+  assert.match(f, /alimiter=limit=0\.98:level=0/);
+});

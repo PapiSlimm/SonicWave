@@ -15,18 +15,18 @@ function graph(ctx,state,destination){
   left.gain.value=Math.min(1,1-t.pan);right.gain.value=Math.min(1,1+t.pan);input.connect(split);split.connect(left,0);split.connect(right,1);left.connect(merge,0,0);right.connect(merge,0,1);merge.connect(master);
   tracks.set(t.id,{input,left,right});
  }
- return {master,tracks,disconnect(){master.disconnect();for(const t of tracks.values())t.input.disconnect();}};
+ return {master,tracks,disconnect(){master.disconnect();for(const t of tracks.values()){t.input.disconnect();t.left.disconnect();t.right.disconnect();}}};
 }
 export class AudioEngine{
- constructor(){this.ctx=null;this.buffers=new Map();this.sources=[];this.playing=false;this.position=0;this.anchor=0;this.graph=null;this.analyser=null;}
- context(){return this.ctx??=new (window.AudioContext||window.webkitAudioContext)();}
+ constructor(){this.ctx=null;this.buffers=new Map();this.sources=[];this.playing=false;this.position=0;this.anchor=0;this.graph=null;this.analyser=null;this.generation=0;this.meterData=new Float32Array(512);}
+ context(){return this.ctx??=new (window.AudioContext||window.webkitAudioContext)({latencyHint:"interactive"});}
  async decode(blob){if(blob.size>100*1024**2)throw Error('Audio file exceeds the 100 MB studio limit');const b=await this.context().decodeAudioData(await blob.arrayBuffer());if(b.duration>600)throw Error('Audio source exceeds 10 minutes');return b;}
  add(key,buffer){const current=[...this.buffers.values()].reduce((n,b)=>n+b.length*b.numberOfChannels*4,0);if(!this.buffers.has(key)&&current+buffer.length*buffer.numberOfChannels*4>256*1024**2)throw Error('Decoded audio memory limit reached');this.buffers.set(key,buffer);}
  clear(){this.pause();this.position=0;this.buffers.clear();}
  time(){return this.playing?this.position+Math.max(0,this.context().currentTime-this.anchor):this.position;}
- pause(){this.position=this.time();this.playing=false;for(const s of this.sources){try{s.stop();s.disconnect();}catch{}}this.sources=[];this.graph?.disconnect();this.graph=null;this.analyser?.disconnect();this.analyser=null;}
+ pause(){this.generation++;this.position=this.time();this.playing=false;for(const s of this.sources){try{s.stop();s.disconnect();}catch{}}this.sources=[];this.graph?.disconnect();this.graph=null;this.analyser?.disconnect();this.analyser=null;}
  stop(){this.pause();this.position=0;}
- async play(state,pos=this.position){this.pause();const ctx=this.context();await ctx.resume();
+ async play(state,pos=this.position){this.pause();const generation=this.generation,ctx=this.context();await ctx.resume();if(generation!==this.generation)return false;
   this.position=clamp(pos,0,projectLength(state,this.buffers));this.anchor=ctx.currentTime+.035;
   this.analyser=ctx.createAnalyser();this.analyser.fftSize=512;this.analyser.connect(ctx.destination);this.graph=graph(ctx,state,this.analyser);
   const plan=schedulePlan(state,this.buffers,this.position);if(!plan.length){this.graph.disconnect();this.graph=null;this.analyser.disconnect();this.analyser=null;return false;}
@@ -38,5 +38,5 @@ export class AudioEngine{
   for(const clip of schedulePlan(state,this.buffers)){const s=ctx.createBufferSource();s.buffer=this.buffers.get(clip.src);s.connect(g.tracks.get(clip.trackId).input);s.start(clip.when,clip.offset,clip.duration);}
   const result=await ctx.startRendering();return new Blob([wavBytes(result)],{type:'audio/wav'});
  }
- meter(){if(!this.analyser)return 0;const data=new Float32Array(this.analyser.fftSize);this.analyser.getFloatTimeDomainData(data);return Math.min(1,Math.sqrt(data.reduce((sum,x)=>sum+x*x,0)/data.length)*3);}
+ meter(){if(!this.analyser)return 0;const data=this.meterData;this.analyser.getFloatTimeDomainData(data);return Math.min(1,Math.sqrt(data.reduce((sum,x)=>sum+x*x,0)/data.length)*3);}
 }

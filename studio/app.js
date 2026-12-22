@@ -1,48 +1,53 @@
 import {Api} from './api.js';
-import {AudioEngine} from './engine.js';
+import {AudioEngine,wavBytes} from './engine.js';
+import {INSTRUMENTS,MIDI_SOURCE,validatePattern,patternDuration,patternWork,midiBuffer} from './synth.js';
+import {createBackup,readBackup} from './backup.js';
 import * as local from './local.js';
 import {blank,newTrack,normalize,History,locate,moveClip,splitClip,trimClip,duplicateClip,clipDuration,projectLength,quantize,formatTime,id,clamp,MAX_CLIPS,MAX_TRACKS,activeTracks} from './model.js';
 const $=s=>document.getElementById(s),el=(tag,cls,text)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n;};
 const btn=(text,fn,cls='button compact')=>{const b=el('button',cls,text);b.type='button';b.addEventListener('click',fn);return b;};
 const api=new Api(),engine=new AudioEngine(),history=new History();
 let session={id:'demo',mode:'local',role:'owner',version:0},state=blank(),dirty=false,saving=false,revision=0,busy=false,loop=false,snap=true,zoom=1,px=52,selectedTrack=null,selectedClip=null,projects=[],socket=null,recording=null,loadToken=0,socketLoading=null,remoteNotice=false;
-const names=new Map();
+const names=new Map();let draftStored=false;let recordPending=false;let audioSettings={deviceId:'',compensation:0,overdub:true};
 const timeline=$('timeline'),dialog=$('dialog'),content=$('dialog-content');
 const message=(text,error=false)=>{$('message').textContent=text;$('message').classList.toggle('error',error);};
 function errorText(e){return String(e?.message||e).replaceAll('_',' ');}
 function report(e){message(errorText(e),true);}
 function syncStatus(){
- const node=$('save-status');node.textContent=saving?'Saving…':dirty?'Unsaved changes':session.mode==='cloud'?'Cloud saved':'Local session';node.classList.toggle('dirty',dirty);
+ $('engine-rate').textContent=(engine.ctx?.sampleRate||48000)/1000+' kHz';
+ const node=$('save-status');node.textContent=saving?'Saving…':dirty?(session.mode==='local'&&draftStored?'Recovery saved':'Unsaved changes'):session.mode==='cloud'?'Cloud saved':'Local session';node.classList.toggle('dirty',dirty);
  $('save').disabled=saving||busy;$('undo').disabled=!history.past.length||busy;$('redo').disabled=!history.future.length||busy;
  $('account-label').textContent=api.user?(api.user.email||'Cloud account'):'Local workspace';$('connection-label').textContent=session.mode==='cloud'?'Cloud project':'Local audio engine';$('connection-detail').textContent=session.mode==='cloud'?(socket?.connected?'Live update channel':'Cloud API • live channel offline'):'Audio stays on this device';$('engine-mode').textContent=session.mode==='cloud'?'Cloud + browser':'Browser';
 }
-function guardSwitch(){return !recording&&!busy&&!saving&&(!dirty||confirm('Discard unsaved changes to this session?'));}
-async function withBusy(work){if(busy)return;busy=true;syncStatus();try{await work();}catch(e){report(e);}finally{busy=false;syncStatus();}}
+function guardSwitch(){return !recording&&!recordPending&&!busy&&!saving&&(!dirty||confirm(session.mode==='local'?'Leave session? A local recovery draft is kept when available.':'Discard unsaved cloud changes?'));}
+async function withBusy(work){if(busy||recording||recordPending)return;busy=true;syncStatus();try{await work();}catch(e){report(e);}finally{busy=false;syncStatus();}}
 function setState(next,{historyRecord=true}={}){
+ if(recording||recordPending){message('Stop recording before editing the arrangement',true);return;}
+ prepareMidi(next);
  if(historyRecord)history.record(state);
  const playing=engine.playing,position=engine.time();engine.pause();
  state=next;dirty=true;revision++;if(!state.tracks.some(t=>t.id===selectedTrack))selectedTrack=state.tracks[0]?.id??null;
- if(!locate(state,selectedClip))selectedClip=null;render();
+ if(!locate(state,selectedClip))selectedClip=null;render();queueDraft();
  if(playing)start(position).catch(report);
 }
 function updateTrack(tid,patch){const next=structuredClone(state);const t=next.tracks.find(v=>v.id===tid);if(!t)return;Object.assign(t,patch);setState(next);}
 function addTrack(){if(state.tracks.length>=MAX_TRACKS)return report(Error('Track limit reached'));const next=structuredClone(state);const t=newTrack('Audio '+(state.tracks.length+1),state.tracks.length);next.tracks.push(t);selectedTrack=t.id;selectedClip=null;setState(next);}
 function select(tid,cid=null){selectedTrack=tid;selectedClip=cid;render();}
 function ensureSelectedTrack(next){let t=next.tracks.find(t=>t.id===selectedTrack);if(!t){if(next.tracks.length>=MAX_TRACKS)throw Error('Track limit reached');t=newTrack('Audio '+(next.tracks.length+1),next.tracks.length);next.tracks.push(t);}selectedTrack=t.id;return t;}
-function addClip(key,name,buffer,at=null){
+function addClip(key,name,buffer,at=null,precise=false){
  const next=structuredClone(state);if(next.tracks.reduce((n,t)=>n+t.clips.length,0)>=MAX_CLIPS)throw Error('Clip limit reached');
  const t=ensureSelectedTrack(next);const position=at??(t.clips.length?Math.max(...t.clips.map(c=>c.startTime+clipDuration(c,engine.buffers.get(c.src)))):engine.time());
- const clip={id:id(),src:key,name:String(name).slice(0,120),startTime:clamp(quantize(position,state.bpm,snap),0,3600-buffer.duration),sourceOffsetSec:0,durationSec:buffer.duration};
+ const clip={id:id(),src:key,name:String(name).slice(0,120),startTime:clamp(quantize(position,state.bpm,!precise&&snap),0,3600-buffer.duration),sourceOffsetSec:0,durationSec:buffer.duration};
  t.clips.push(clip);selectedClip=clip.id;names.set(key,clip.name);setState(next);
 }
-async function importFile(file,at=null){
+async function importFile(file,at=null,precise=false){
  if(file.size>100*1024**2)throw Error('Studio import limit is 100 MB');
  message('Decoding '+file.name+'…');const buffer=await engine.decode(file);let key;
  if(session.mode==='cloud'){
   if(!api.token)throw Error('Sign in to upload');message('Uploading '+file.name+'…');const type=file.type.split(';')[0]||mimeFor(file.name);
   const normalizedFile=new File([file],file.name,{type});const r=await api.upload(session.id,normalizedFile);key=r.objectName;
  }else{key='local:'+id();await local.putAsset(key,file);}
- engine.add(key,buffer);addClip(key,file.name.replace(/\.[^.]+$/,''),buffer,at);message('Imported '+file.name);
+ engine.add(key,buffer);addClip(key,file.name.replace(/\.[^.]+$/,''),buffer,at,precise);message('Imported '+file.name);
 }
 function mimeFor(name){const ext=name.split('.').pop().toLowerCase();return ({wav:'audio/wav',mp3:'audio/mpeg',m4a:'audio/mp4',flac:'audio/flac',ogg:'audio/ogg',webm:'audio/webm'})[ext]||'application/octet-stream';}
 async function files(list){await withBusy(async()=>{for(const file of list)await importFile(file);});}
@@ -54,7 +59,7 @@ function drawWave(canvas,clip,buffer,color){
  if(!len)return;const mid=h/2;ctx.globalAlpha=.85;ctx.fillRect(0,mid,w,1);
  for(let x=0;x<w;x++){let a=0,b=0;const from=start+Math.floor(x*len/w),to=Math.min(data.length,start+Math.max(Math.floor((x+1)*len/w),Math.floor(x*len/w)+1));const stride=Math.max(1,Math.floor((to-from)/30));for(let i=from;i<to;i+=stride){const s=data[i];if(s>a)a=s;if(s<b)b=s;}ctx.fillRect(x,mid-a*mid,1,Math.max(1,(a-b)*mid));}
 }
-function seek(sec){const pos=clamp(sec,0,Math.max(0,projectLength(state,engine.buffers)));const was=engine.playing;engine.pause();engine.position=pos;if(was)start(pos).catch(report);updateTransport();}
+function seek(sec){if(recording||recordPending)return;const pos=clamp(sec,0,Math.max(0,projectLength(state,engine.buffers)));const was=engine.playing;engine.pause();engine.position=pos;if(was)start(pos).catch(report);updateTransport();}
 function renderTimeline(){
  const left=timeline.parentElement.scrollLeft,top=timeline.parentElement.scrollTop;
  timeline.replaceChildren();const duration=Math.max(18,projectLength(state,engine.buffers)+4);px=52*zoom;const trackHead=parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--track-head'))||170;
@@ -74,7 +79,7 @@ function renderTimeline(){
   if(!t.clips.length)lane.append($('empty-template').content.cloneNode(true));
   for(const c of t.clips){
    const b=engine.buffers.get(c.src);const clip=el('div','clip'+(c.id===selectedClip?' selected':'')+(!b?' missing':''));clip.setAttribute('role','button');clip.tabIndex=0;clip.dataset.clipId=c.id;clip.setAttribute('aria-label',c.name+' at '+c.startTime.toFixed(2)+' seconds');clip.style.setProperty('--clip-color',t.color);clip.style.left=c.startTime*px+'px';clip.style.width=Math.max(3,clipDuration(c,b)*px)+'px';
-   const title=el('div','clip-label',c.name);const canvas=el('canvas');clip.append(title,canvas);lane.append(clip);waveDraw.push([canvas,c,b,t.color]);clip.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();select(t.id,c.id);}});
+   const title=el('div','clip-label',(c.midi?'♫ ':'')+c.name);const canvas=el('canvas');clip.append(title,canvas);lane.append(clip);waveDraw.push([canvas,c,b,t.color]);clip.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();select(t.id,c.id);}});
    clip.addEventListener('pointerdown',e=>{
     if(e.button!==0||busy)return;e.preventDefault();e.stopPropagation();
     const x=e.clientX,y=e.clientY;let moved=false;const oldScroll=timeline.parentElement.scrollLeft;clip.setPointerCapture(e.pointerId);
@@ -107,7 +112,8 @@ function field(label,value,type,onchange,opts={}){
 }
 function renderInspector(){
  const box=$('inspector-body');box.replaceChildren();const f=locate(state,selectedClip),t=state.tracks.find(t=>t.id===selectedTrack);$('inspector-type').textContent=f?'Audio clip':t?'Track':'Session';
- if(f){const b=engine.buffers.get(f.clip.src),c=f.clip;const card=el('div','inspector-clip');card.append(el('strong','',c.name),el('small','',b?'Decoded audio · '+b.numberOfChannels+' ch':'Missing audio source'));box.append(card);
+ if(f){const b=engine.buffers.get(f.clip.src),c=f.clip;const card=el('div','inspector-clip');card.append(el('strong','',c.name),el('small','',c.midi?'MIDI · '+c.midi.instrument+' · '+c.midi.notes.length+' notes':b?'Decoded audio · '+b.numberOfChannels+' ch':'Missing audio source'));box.append(card);
+  if(c.midi)box.append(btn('Edit MIDI pattern',()=>midiDialog(),'button primary'));
   box.append(field('Clip name',c.name,'text',value=>{const next=structuredClone(state);locate(next,c.id).clip.name=String(value).slice(0,120);setState(next);},{maxLength:120}),field('Start (seconds)',c.startTime.toFixed(3),'number',v=>setState(moveClip(state,c.id,v,t.id,b,false)),{min:0,max:3600,step:.01}),
    field('Source offset (seconds)',c.sourceOffsetSec.toFixed(3),'number',v=>setState(trimClip(state,c.id,v,clipDuration(c,b),b)),{min:0,max:3600,step:.01}),
    field('Duration (seconds)',clipDuration(c,b).toFixed(3),'number',v=>setState(trimClip(state,c.id,c.sourceOffsetSec,v,b)),{min:.01,max:3600,step:.01}));
@@ -118,7 +124,7 @@ function renderInspector(){
  box.append(btn('Remove track',()=>{if(confirm('Remove this track and its clips?')){setState({...state,tracks:state.tracks.filter(x=>x.id!==t.id)});}},'button compact danger-hover'));}
 }
 function renderLibrary(){
- const list=$('library-list');list.replaceChildren();const unique=new Map();for(const t of state.tracks)for(const c of t.clips)unique.set(c.src,c.name);
+ const list=$('library-list');list.replaceChildren();const unique=new Map();for(const t of state.tracks)for(const c of t.clips)if(!c.midi)unique.set(c.src,c.name);
  for(const [key,name] of unique){const b=engine.buffers.get(key),a=el('div','asset');const info=el('div');info.append(el('strong','',name),el('small','',b?b.duration.toFixed(1)+' s · audio':'Unavailable'));const add=btn('+',()=>{try{if(!b)throw Error('Audio missing');addClip(key,name,b);}catch(e){report(e);}},'');add.setAttribute('aria-label','Add '+name+' to track');a.append(el('span','wave-icon','≋'),info,add);list.append(a);}
 }
 function renderProjectList(){
@@ -138,11 +144,11 @@ async function start(pos=engine.position){
  if(!await engine.play(state,pos))message('No audible clips at this position');else message('Playing session');updateTransport();
 }
 let loopPending=false;function tick(){
- if(engine.playing){const end=projectLength(state,engine.buffers);if(engine.time()>=end){engine.pause();engine.position=end;if(loop&&!loopPending){loopPending=true;start(0).catch(report).finally(()=>{loopPending=false;});}else message('Playback complete');}}
+ if(engine.playing){const end=projectLength(state,engine.buffers);if(engine.time()>=end){engine.pause();engine.position=end;if(loop&&!loopPending&&!recording){loopPending=true;start(0).catch(report).finally(()=>{loopPending=false;});}else message('Playback complete');}}
  updateTransport();requestAnimationFrame(tick);
 }
 async function refreshProjects(){
- const locals=await local.getLocalProjects().catch(()=>[]);const rows=locals.map(p=>({...p,mode:'local',role:'owner'}));
+ const locals=await local.getLocalProjects().catch(()=>[]),drafts=await local.getDrafts().catch(()=>[]);const projectMap=new Map(locals.map(p=>[p.id,p]));for(const d of drafts)if(!projectMap.has(d.id)||d.updatedAt>=projectMap.get(d.id).updatedAt)projectMap.set(d.id,d);const rows=[...projectMap.values()].map(p=>({...p,mode:'local',role:'owner'}));
  if(!rows.some(p=>p.id==='demo'))rows.unshift({id:'demo',name:'Neon afterhours',mode:'local',role:'owner'});
  if(api.token){const cloud=await api.projects();projects=[...cloud.map(p=>({...p,mode:'cloud'})),...rows];}else projects=rows;
  renderProjectList();
@@ -164,27 +170,86 @@ async function connectSocket(){
   });
  }catch{message('Live channel unavailable; use Save / reload for cloud edits');}
 }
+// Durable recovery snapshots are local only; explicit Save still commits the project.
+function queueDraft(){
+ if(session.mode!=='local')return;const pid=session.id,rev=revision,snapshot=structuredClone(state);draftStored=false;syncStatus();
+ local.putDraft({id:pid,name:snapshot.name,state:snapshot,updatedAt:Date.now()}).then(()=>{if(session.id===pid&&revision===rev&&dirty){draftStored=true;syncStatus();}}).catch(()=>{if(session.id===pid&&revision===rev){draftStored=false;message('Recovery storage unavailable — export a backup or save manually',true);}});
+}
 async function openProject(p,quiet=false){
- const token=++loadToken;closeSocket();engine.clear();names.clear();history.reset();selectedTrack=null;selectedClip=null;remoteNotice=false;message('Opening session…');let entry;
- if(p.mode==='cloud'){entry=await api.project(p.id);session={id:p.id,mode:'cloud',version:entry.version,role:entry.role||p.role||'owner'};}
- else{entry=await local.getProject(p.id);if(!entry&&p.id==='demo')entry=await local.createDemo(engine);if(!entry)throw Error('Local project not found');session={id:p.id,mode:'local',version:0,role:'owner'};}
- state=normalize(entry.state||{},entry.name,entry.bpm);selectedTrack=state.tracks[0]?.id??null;selectedClip=state.tracks[0]?.clips[0]?.id??null;dirty=false;revision++;
- const unique=[...new Set(state.tracks.flatMap(t=>t.clips.map(c=>c.src)))];let missing=0;for(const key of unique){if(token!==loadToken)return;if(engine.buffers.has(key))continue;try{const b=session.mode==='cloud'?await engine.decode(await api.audio(session.id,key)):await local.loadLocalAudio(key,engine);if(token!==loadToken)return;engine.add(key,b);}catch{missing++;}}
- render();if(!quiet)await refreshProjects().catch(report);message(missing?missing+' audio sources unavailable; re-import or remove them.':'Session ready · press Play to listen',missing>0);connectSocket();
+ const token=++loadToken;message('Opening session…');let entry,recovered=false;
+ if(p.mode==='cloud')entry=await api.project(p.id);
+ else{entry=await local.getProject(p.id);const draft=await local.getDraft(p.id);if(draft&&(!entry||draft.updatedAt>=entry.updatedAt)){entry=draft;recovered=true;}if(!entry&&p.id!=='demo')throw Error('Local project not found');}
+ if(token!==loadToken)return;closeSocket();engine.clear();midiAssets.clear();names.clear();history.reset();selectedTrack=null;selectedClip=null;remoteNotice=false;
+ if(p.mode==='cloud')session={id:p.id,mode:'cloud',version:entry.version,role:entry.role||p.role||'owner'};
+ else{if(!entry)entry=await local.createDemo(engine);session={id:p.id,mode:'local',version:0,role:'owner'};try{localStorage.setItem('sw-last-local-project',p.id);}catch{}}
+ state=normalize(entry.state||{},entry.name,entry.bpm);selectedTrack=state.tracks[0]?.id??null;selectedClip=state.tracks[0]?.clips[0]?.id??null;dirty=recovered;draftStored=recovered;revision++;
+ prepareMidi(state);const unique=[...new Set(state.tracks.flatMap(t=>t.clips.filter(c=>!c.midi).map(c=>c.src)))];let missing=0;for(const key of unique){if(token!==loadToken)return;if(engine.buffers.has(key))continue;try{const b=session.mode==='cloud'?await engine.decode(await api.audio(session.id,key)):await local.loadLocalAudio(key,engine);if(token!==loadToken)return;engine.add(key,b);}catch{missing++;}}
+ render();if(!quiet)await refreshProjects().catch(report);message(missing?missing+' audio sources unavailable; re-import or remove them.':recovered?'Recovered local unsaved draft · Save to commit':'Session ready · press Play to listen',missing>0);connectSocket();
 }
 async function saveProject(){
- if(saving)return false;saving=true;syncStatus();const rev=revision,snapshot=structuredClone(state),pid=session.id;
+ if(saving||busy||recording||recordPending)return false;saving=true;syncStatus();const rev=revision,snapshot=structuredClone(state),pid=session.id;
  try{
   if(session.mode==='cloud'){
    if(remoteNotice)throw Error('A newer cloud version exists. Reopen the project before saving.');
    const r=await api.save(pid,session.version,snapshot);if(pid===session.id)session.version=r.version;
   }else await local.putProject({id:pid,name:snapshot.name,state:snapshot,updatedAt:Date.now()});
-  if(revision===rev&&pid===session.id)dirty=false;message('Session saved');await refreshProjects().catch(()=>{});return true;
+  if(revision===rev&&pid===session.id){dirty=false;draftStored=false;}message('Session saved');await refreshProjects().catch(()=>{});return true;
  }catch(e){if(e.status===409){remoteNotice=true;message('Save conflict — another editor saved. Download session JSON before reopening.',true);}else report(e);return false;}finally{saving=false;syncStatus();}
 }
 function download(blob,name){const url=URL.createObjectURL(blob),a=el('a');a.href=url;a.download=name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),3000);}
-function showDialog(title,...nodes){$('dialog-title').textContent=title;content.replaceChildren(...nodes);if(!dialog.open)dialog.showModal();}
+function showDialog(title,...nodes){stopPreview();dialog.classList.remove('midi-dialog');$('dialog-title').textContent=title;content.replaceChildren(...nodes);if(!dialog.open)dialog.showModal();}
 function dialogError(text){let e=content.querySelector('.dialog-error');if(!e){e=el('p','dialog-error');content.append(e);}e.textContent=text;}
+// MIDI patterns are immutable sources: editing creates a new source key so split,
+// duplicate, undo and redo never accidentally change another clip.
+const midiAssets=new Map();
+function prepareMidi(next){
+ const wanted=new Map();let notes=0,seconds=0,work=0;
+ for(const t of next.tracks)for(const c of t.clips){if(!c.midi)continue;const p=validatePattern(c.midi),sig=JSON.stringify(p);if(!MIDI_SOURCE.test(c.src)||!Number.isFinite(c.durationSec)||c.durationSec<.01||c.sourceOffsetSec<0||c.sourceOffsetSec+c.durationSec>patternDuration(p)+.001||wanted.has(c.src)&&wanted.get(c.src).sig!==sig)throw Error('Invalid MIDI clip');notes+=p.notes.length;seconds+=patternDuration(p);work+=patternWork(p);wanted.set(c.src,{p,sig});}
+ if(notes>512||seconds>300||work>240)throw Error('MIDI session synthesis budget exceeded');
+ const prepared=new Map();let bytes=[...engine.buffers].filter(([key])=>!MIDI_SOURCE.test(key)).reduce((n,[,b])=>n+b.length*b.numberOfChannels*4,0);
+ for(const [key,{p,sig}] of wanted){const b=midiAssets.get(key)===sig&&engine.buffers.get(key)||midiBuffer(engine.context(),p);bytes+=b.length*4;if(bytes>256*1024**2)throw Error('Decoded audio memory limit reached');prepared.set(key,b);}
+ for(const key of engine.buffers.keys())if(MIDI_SOURCE.test(key))engine.buffers.delete(key);
+ midiAssets.clear();for(const [key,b] of prepared){engine.buffers.set(key,b);midiAssets.set(key,wanted.get(key).sig);}
+}
+let previewSource=null;
+function stopPreview(){if(previewSource){try{previewSource.stop();previewSource.disconnect();}catch{}previewSource=null;}}
+function midiDialog(forceNew=false){
+ if(busy||recording)return;engine.pause();updateTransport();stopPreview();
+ const selected=forceNew?null:locate(state,selectedClip),editing=selected?.clip?.midi?selected:null;
+ let pattern=editing?structuredClone(editing.clip.midi):{instrument:'keys',bpm:state.bpm,steps:16,notes:[]};
+ const title=editing?'Edit MIDI pattern':'Create MIDI pattern';
+ const controls=el('div','midi-controls'),gridHost=el('div','piano-scroll'),status=el('p','dialog-note'),labels=el('div','midi-actions');
+ const selectControl=(label,values,current,change)=>{const wrap=el('label','midi-control',label),input=el('select');input.setAttribute('aria-label',label);for(const [value,name] of values){const opt=el('option','',name);opt.value=value;input.append(opt);}input.value=String(current);input.onchange=()=>change(input.value);wrap.append(input);controls.append(wrap);return input;};
+ let pitchBase=48,noteLength=2,velocity=96;
+ const instrument=selectControl('Instrument',INSTRUMENTS.map(x=>[x,x[0].toUpperCase()+x.slice(1)]),pattern.instrument,v=>{pattern.instrument=v;});
+ selectControl('Pattern steps',[[16,'1 bar'],[32,'2 bars'],[64,'4 bars']],pattern.steps,v=>{pattern.steps=Number(v);pattern.notes=pattern.notes.filter(n=>n.step<pattern.steps).map(n=>({...n,length:Math.min(n.length,pattern.steps-n.step)}));draw();});
+ selectControl('Octave range',[[24,'C1–B2'],[36,'C2–B3'],[48,'C3–B4'],[60,'C4–B5'],[72,'C5–B6']],pitchBase,v=>{pitchBase=Number(v);draw();});
+ selectControl('Note length',[[1,'1/16'],[2,'1/8'],[4,'1/4'],[8,'1/2'],[16,'1 bar']],noteLength,v=>{noteLength=Number(v);});
+ const tempo=el('input');tempo.type='number';tempo.min=40;tempo.max=240;tempo.value=pattern.bpm;tempo.setAttribute('aria-label','Pattern tempo');const tempoLabel=el('label','midi-control','Pattern BPM');tempoLabel.append(tempo);controls.append(tempoLabel);
+ tempo.onchange=()=>{pattern.bpm=Math.round(clamp(Number(tempo.value)||120,40,240));tempo.value=pattern.bpm;draw();};
+ const vel=el('input');vel.type='number';vel.min=1;vel.max=127;vel.value=velocity;vel.setAttribute('aria-label','Note velocity');vel.onchange=()=>{velocity=Math.round(clamp(Number(vel.value)||96,1,127));vel.value=velocity;};const vl=el('label','midi-control','Velocity');vl.append(vel);controls.append(vl);
+ const pitches=['C','C♯','D','D♯','E','F','F♯','G','G♯','A','A♯','B'];
+ const noteName=p=>pitches[p%12]+(Math.floor(p/12)-1);
+ function draw(){
+  const scrollLeft=gridHost.scrollLeft,scrollTop=gridHost.scrollTop;gridHost.replaceChildren();const grid=el('div','piano-grid');grid.style.gridTemplateColumns='62px repeat('+pattern.steps+', minmax(25px, 1fr))';grid.append(el('div','piano-corner','PITCH'));
+  for(let step=0;step<pattern.steps;step++)grid.append(el('div','piano-beat'+(step%4===0?' beat':''),step%4===0?String(step/4+1):''));
+  for(let pitch=pitchBase+23;pitch>=pitchBase;pitch--){
+   const black=[1,3,6,8,10].includes(pitch%12),key=el('div','piano-key'+(black?' black':''),noteName(pitch));grid.append(key);
+   for(let step=0;step<pattern.steps;step++){const n=pattern.notes.find(n=>n.pitch===pitch&&step>=n.step&&step<n.step+n.length),cell=btn('',()=>{if(n){pattern.notes=pattern.notes.filter(x=>x!==n);}else{if(pattern.notes.length>=128){status.textContent='Pattern note limit reached';return;}pattern.notes.push({pitch,step,length:Math.min(noteLength,pattern.steps-step),velocity});}draw();},'piano-cell'+(black?' black':'')+(step%4===0?' beat':'')+(n?' note-on':'')+(n?.step===step?' note-start':''));cell.setAttribute('aria-label',noteName(pitch)+' step '+(step+1));cell.setAttribute('aria-pressed',String(!!n));grid.append(cell);}
+  }
+  gridHost.append(grid);gridHost.scrollLeft=scrollLeft;gridHost.scrollTop=scrollTop;status.textContent=pattern.notes.length+' notes · '+patternDuration(pattern).toFixed(2)+' seconds · click cells to add/remove notes';
+ }
+ labels.append(btn('Fill example',()=>{pattern.notes=[0,4,8,12].map((step,i)=>({pitch:[60,64,67,69][i],step,length:Math.min(3,pattern.steps-step),velocity:95}));draw();},'button'),btn('Clear notes',()=>{pattern.notes=[];draw();},'button'),btn('Preview',async()=>{try{stopPreview();const ctx=engine.context();await ctx.resume();if(!dialog.open||!dialog.classList.contains('midi-dialog'))return;const source=ctx.createBufferSource();source.buffer=midiBuffer(ctx,pattern);source.connect(ctx.destination);source.onended=()=>{source.disconnect();if(previewSource===source)previewSource=null;};previewSource=source;source.start();}catch(e){dialogError(errorText(e));}},'button'),btn('Stop preview',stopPreview,'button'),btn(editing?'Apply changes':'Add MIDI clip',()=>{
+  try{
+   const p=validatePattern(pattern);if(!p.notes.length)throw Error('Add at least one note');const next=structuredClone(state);
+   if(editing){const c=locate(next,editing.clip.id)?.clip;if(!c)throw Error('Clip no longer exists');const oldDuration=patternDuration(c.midi);const whole=c.sourceOffsetSec===0&&Math.abs(c.durationSec-oldDuration)<.002;c.src='midi:'+id();c.midi=p;c.sourceOffsetSec=whole?0:Math.min(c.sourceOffsetSec,Math.max(0,patternDuration(p)-.01));c.durationSec=Math.min(whole?patternDuration(p):c.durationSec,patternDuration(p)-c.sourceOffsetSec,3600-c.startTime);if(c.durationSec<.01)throw Error('Pattern does not fit the timeline');}
+   else{if(next.tracks.length>=MAX_TRACKS||next.tracks.reduce((n,t)=>n+t.clips.length,0)>=MAX_CLIPS)throw Error('Track or clip limit reached');const t=newTrack(p.instrument[0].toUpperCase()+p.instrument.slice(1)+' MIDI',next.tracks.length),durationSec=patternDuration(p),clip={id:id(),src:'midi:'+id(),name:'MIDI pattern',midi:p,startTime:clamp(quantize(engine.time(),state.bpm,snap),0,3600-durationSec),sourceOffsetSec:0,durationSec};t.clips.push(clip);next.tracks.push(t);selectedTrack=t.id;selectedClip=clip.id;}
+   stopPreview();setState(next);dialog.close();message('MIDI pattern saved to arrangement');
+  }catch(e){dialogError(errorText(e));}
+ },'button primary'));
+ showDialog(title,controls,gridHost,status,labels);dialog.classList.add('midi-dialog');draw();
+}
+
 function accountDialog(){
  if(api.user){const note=el('p','dialog-note','Signed in as '+api.user.email+'. Cloud projects use the configured SonicWave server. Local sessions and files are not uploaded automatically.');
  showDialog('Cloud account',note,btn('Projects',openProjectsDialog,'button'),btn('Sign out',()=>{if(busy||saving||recording)return;if(session.mode==='cloud'&&!guardSwitch())return;const wasCloud=session.mode==='cloud';api.signOut();closeSocket();dialog.close();withBusy(async()=>{if(wasCloud)await openProject({id:'demo',mode:'local'});else await refreshProjects();});},'button'));return;}
@@ -198,8 +263,47 @@ async function openProjectsDialog(){
  const form=el('form','form-grid'),input=el('input');input.placeholder='New session name';input.required=true;input.maxLength=100;const mode=el('select');for(const [value,text] of [['local','Local project'],...(api.token?[['cloud','Cloud project']]:[])]){const opt=el('option','',text);opt.value=value;mode.append(opt);}if(api.token)mode.value='cloud';const create=el('button','button primary','Create session');create.type='submit';form.append(input,mode,create);form.addEventListener('submit',e=>{e.preventDefault();if(!guardSwitch())return;dialog.close();withBusy(async()=>{const name=input.value.trim();if(!name)throw Error('Enter a name');if(mode.value==='cloud'){const record=await api.create(name);await openProject({id:record.id,mode:'cloud'});}else{const record={id:id(),name,state:blank(name),updatedAt:Date.now()};await local.putProject(record);await openProject({id:record.id,mode:'local'});}});});content.append(form);
  for(const p of projects){const card=el('div','project-card'),info=el('div');info.append(el('strong','',p.name),el('small','',p.mode==='cloud'?'Cloud · '+(p.role||'owner'):'Local'));card.append(info,btn('Open',()=>{if(!guardSwitch())return;dialog.close();withBusy(()=>openProject(p));}));if(p.id!=='demo'&&p.role==='owner'){card.append(btn('Delete',async()=>{if(!confirm('Permanently delete this session?'))return;try{if(p.mode==='cloud')await api.remove(p.id);else await local.deleteProject(p.id);if(session.id===p.id){dialog.close();await withBusy(()=>openProject({id:'demo',mode:'local'}));}else openProjectsDialog();}catch(e){dialogError(errorText(e));}},'button compact danger-hover'));}content.append(card);}
  if(!api.user)content.append(btn('Sign in for cloud projects',accountDialog,'button'));
+ content.append(btn('Download portable backup',backupCurrent,'button primary'),btn('Restore portable backup',()=>$('backup-input').click(),'button'));
  content.append(btn('Download current session JSON',()=>download(new Blob([JSON.stringify(state,null,2)],{type:'application/json'}),state.name+'.json'),'button'));
 }
+async function backupCurrent(){
+ try{
+  if(busy||recording||recordPending)throw Error('Finish the current operation first');
+  const snapshot=structuredClone(state),mode=session.mode,pid=session.id;
+  for(const t of snapshot.tracks)for(const c of t.clips)if(!Number.isFinite(c.durationSec)){const b=engine.buffers.get(c.src);if(!b)throw Error('Missing audio source: '+c.name);c.durationSec=clipDuration(c,b);}
+  await withBusy(async()=>{
+   message('Building portable project backup…');
+   const backup=await createBackup(snapshot,async key=>{
+    if(mode==='cloud')return api.audio(pid,key);
+    if(key.startsWith('demo:')){const b=engine.buffers.get(key);if(!b)throw Error('Demo source unavailable');return new Blob([wavBytes(b)],{type:'audio/wav'});}
+    return local.getAsset(key);
+   });
+   download(backup,snapshot.name.replace(/[\\/:*?"<>|]/g,'_')+'.swproject');message('Portable backup downloaded');
+  });
+ }catch(e){report(e);}
+}
+async function restoreFile(file){
+ if(!file||!guardSwitch())return;
+ await withBusy(async()=>{
+  message('Validating portable backup…');const {state:restored,assets}=await readBackup(file);let decodedBytes=0;const durations=new Map();
+  for(const [key,blob] of assets){const b=await engine.decode(blob);decodedBytes+=b.length*b.numberOfChannels*4;if(decodedBytes>256*1024**2)throw Error('Backup exceeds decoded audio memory limit');durations.set(key,b.duration);}
+  for(const t of restored.tracks)for(const c of t.clips)if(!c.midi&&c.sourceOffsetSec+c.durationSec>(durations.get(c.src)??0)+.025)throw Error('Clip trim exceeds restored source');
+  const entry={id:id(),name:restored.name,state:restored,updatedAt:Date.now()};await local.restoreProject(entry,assets);dialog.close();await openProject({id:entry.id,mode:'local'});message('Portable project restored as a new local session');
+ });
+}
+async function audioSetup(){
+ const section=el('div','form-grid'),info=el('p','dialog-note'),ctx=engine.context();
+ const device=el('select'),defaultOpt=el('option','','System default microphone');defaultOpt.value='';device.append(defaultOpt);
+ const label=el('label','','Input device');label.append(device);section.append(label);
+ try{for(const d of await navigator.mediaDevices?.enumerateDevices?.()||[])if(d.kind==='audioinput'&&d.deviceId&&d.deviceId!=='default'){const o=el('option','',d.label||'Microphone '+device.options.length);o.value=d.deviceId;device.append(o);}}catch{}
+ device.value=audioSettings.deviceId;if(!device.value)audioSettings.deviceId='';
+ device.onchange=()=>audioSettings.deviceId=device.value;
+ const comp=el('input');comp.type='number';comp.min=-500;comp.max=500;comp.step=5;comp.value=audioSettings.compensation;comp.setAttribute('aria-label','Recording compensation (ms)');const cl=el('label','','Recording compensation (ms)');cl.append(comp);section.append(cl);comp.onchange=()=>{audioSettings.compensation=clamp(Number(comp.value)||0,-500,500);comp.value=audioSettings.compensation;};
+ const check=el('input');check.type='checkbox';check.checked=audioSettings.overdub;check.onchange=()=>audioSettings.overdub=check.checked;const checkLabel=el('label','dialog-check');checkLabel.append(check,el('span','','Play arrangement while recording (overdub)'));section.append(checkLabel);
+ const rate=ctx.sampleRate,base=Math.round((ctx.baseLatency||0)*1000),output=Number.isFinite(ctx.outputLatency)?Math.round(ctx.outputLatency*1000)+' ms':'not reported';info.textContent='Audio context '+rate+' Hz · reported base latency '+base+' ms · output latency '+output+'. Positive compensation moves a recorded clip earlier; calibrate by listening to a test take. Use headphones; input is not monitored.';
+ showDialog('Audio setup',info,section,el('p','dialog-note','Device labels may be unavailable until microphone permission is granted. These are session-only settings, not measured end-to-end latency.'),btn('Done',()=>dialog.close(),'button primary'));
+}
+
 function exportDialog(){
  const note=el('p','dialog-note','Browser export renders the current arrangement as stereo 16-bit PCM WAV. Cloud render uses the saved project and the server’s 24-bit WAV pipeline.');
  const status=el('p','dialog-note'),localButton=btn('Export on this device',async()=>{localButton.disabled=true;status.textContent='Rendering…';try{if(missingActive())throw Error('Some active audio is missing');const result=await engine.export(state);download(result,state.name+'.wav');status.textContent='WAV generated · '+(result.size/1048576).toFixed(2)+' MB';message('WAV exported');}catch(e){status.textContent=errorText(e);}finally{localButton.disabled=false;}},'button primary');showDialog('Export audio',note,localButton,status);
@@ -221,20 +325,36 @@ async function shareDialog(){
  try{const people=await api.collaborators(session.id);for(const user of people){const card=el('div','project-card'),info=el('div');info.append(el('strong','',user.email),el('small','','Editor'));card.append(info,btn('Revoke',async()=>{if(!confirm('Revoke this editor’s access?'))return;try{await api.revoke(session.id,user.id);shareDialog();}catch(e){dialogError(errorText(e));}}));content.append(card);}if(!people.length)content.append(el('p','dialog-note','No collaborators yet.'));}catch(e){dialogError(errorText(e));}
 }
 async function record(){
- if(recording){recording.recorder.stop();return;}
+ if(recording){if(recording.recorder.state!=='inactive')recording.recorder.stop();return;}
+ if(busy||saving||recordPending)return;
  if(!navigator.mediaDevices?.getUserMedia||!window.MediaRecorder)throw Error('Microphone recording requires HTTPS or localhost and a supported browser');
- engine.pause();const position=engine.position,stream=await navigator.mediaDevices.getUserMedia({audio:true});let recorder;
- try{recorder=new MediaRecorder(stream);}catch(e){stream.getTracks().forEach(t=>t.stop());throw e;}const chunks=[];recorder.ondataavailable=e=>{if(e.data.size)chunks.push(e.data);};const timer=setTimeout(()=>{if(recorder.state==='recording')recorder.stop();},60000);
- recording={recorder,stream};$('record').classList.add('recording');$('record').setAttribute('aria-label','Stop microphone recording');message('Recording microphone · click Record again to stop (60s limit)');
- recorder.onstop=()=>{clearTimeout(timer);stream.getTracks().forEach(t=>t.stop());recording=null;$('record').classList.remove('recording');$('record').setAttribute('aria-label','Record microphone');const type=(recorder.mimeType||'audio/webm').split(';')[0];const ext=type.includes('mp4')?'m4a':type.includes('ogg')?'ogg':'webm';const blob=new File(chunks,'Recording-'+Date.now()+'.'+ext,{type});if(blob.size)withBusy(()=>importFile(blob,position));else message('No microphone audio captured',true);};recorder.onerror=()=>{stream.getTracks().forEach(t=>t.stop());clearTimeout(timer);recording=null;$('record').classList.remove('recording');report(Error('Microphone recording failed'));};recorder.start();
+ recordPending=true;const pid=session.id,mode=session.mode,trackId=selectedTrack;engine.pause();const position=engine.position;let stream;
+ try{
+  const constraints=audioSettings.deviceId?{audio:{deviceId:{exact:audioSettings.deviceId},echoCancellation:false,noiseSuppression:false,autoGainControl:false}}:{audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}};
+  stream=await navigator.mediaDevices.getUserMedia(constraints);
+  if(session.id!==pid||session.mode!==mode)throw Error('Project changed before recording');
+  const recorder=new MediaRecorder(stream),chunks=[],compensation=audioSettings.compensation,overdub=audioSettings.overdub;
+  await engine.context().resume();recorder.ondataavailable=e=>{if(e.data.size)chunks.push(e.data);};
+  const timer=setTimeout(()=>{if(recorder.state==='recording')recorder.stop();},60000);
+  function cleanup(){clearTimeout(timer);stream.getTracks().forEach(t=>t.stop());recording=null;engine.pause();$('record').classList.remove('recording');$('record').setAttribute('aria-label','Record microphone');updateTransport();}
+  recorder.onerror=()=>{cleanup();report(Error('Microphone recording failed'));};
+  recorder.onstop=()=>{cleanup();const type=(recorder.mimeType||'audio/webm').split(';')[0];const ext=type.includes('mp4')?'m4a':type.includes('ogg')?'ogg':'webm';const blob=new File(chunks,'Recording-'+Date.now()+'.'+ext,{type});
+   if(session.id!==pid||session.mode!==mode){message('Recording ended after project switch',true);return;}
+   if(blob.size){selectedTrack=trackId;withBusy(()=>importFile(blob,Math.max(0,position-compensation/1000),true));}else message('No microphone audio captured',true);
+  };
+  recording={recorder,stream};recorder.start(250);recordPending=false;$('record').classList.add('recording');$('record').setAttribute('aria-label','Stop microphone recording');
+  if(overdub&&!missingActive()&&projectLength(state,engine.buffers)>position){try{await engine.play(state,position);}catch{message('Playback unavailable; microphone recording continues',true);}}
+  message(overdub?'Recording overdub · click Record again to stop (60s limit)':'Recording microphone · click Record again to stop (60s limit)');
+ }catch(e){stream?.getTracks().forEach(t=>t.stop());recording=null;throw e;}finally{recordPending=false;}
 }
-$('play').onclick=()=>{if(engine.playing){engine.pause();message('Paused');updateTransport();}else start().catch(report);};$('stop').onclick=()=>{engine.stop();message('Stopped');updateTransport();};$('back').onclick=()=>seek(0);$('loop').onclick=()=>{loop=!loop;$('loop').setAttribute('aria-pressed',String(loop));message(loop?'Loop session enabled':'Loop disabled');};$('record').onclick=()=>record().catch(report);
+$('play').onclick=()=>{if(recording||recordPending)return;if(engine.playing){engine.pause();message('Paused');updateTransport();}else start().catch(report);};$('stop').onclick=()=>{if(recording){recording.recorder.stop();return;}if(recordPending)return;engine.stop();message('Stopped');updateTransport();};$('back').onclick=()=>seek(0);$('loop').onclick=()=>{loop=!loop;$('loop').setAttribute('aria-pressed',String(loop));message(loop?'Loop session enabled':'Loop disabled');};$('record').onclick=()=>record().catch(report);
 $('bpm').onchange=()=>setState({...state,bpm:Math.round(clamp(Number($('bpm').value)||120,40,240))});$('session-name').onchange=()=>setState({...state,name:$('session-name').value.trim().slice(0,100)||'Untitled session'});
 $('save').onclick=()=>saveProject();$('account').onclick=accountDialog;$('export').onclick=exportDialog;$('nav-projects').onclick=$('projects-main').onclick=openProjectsDialog;$('new-project').onclick=openProjectsDialog;$('nav-arrange').onclick=()=>{timeline.parentElement.focus();message('Arrangement');};$('nav-ai').onclick=aiDialog;$('nav-share').onclick=shareDialog;
-$('dialog-close').onclick=()=>dialog.close();$('add-track').onclick=addTrack;$('snap').onclick=()=>{snap=!snap;$('snap').classList.toggle('active',snap);$('snap').setAttribute('aria-pressed',String(snap));};$('zoom-out').onclick=()=>{zoom=clamp(zoom/1.25,.25,4);render();};$('zoom-in').onclick=()=>{zoom=clamp(zoom*1.25,.25,4);render();};
+$('dialog-close').onclick=()=>dialog.close();dialog.addEventListener('close',stopPreview);$('add-midi').onclick=()=>midiDialog(true);$('nav-midi').onclick=()=>midiDialog();$('nav-setup').onclick=audioSetup;$('add-track').onclick=addTrack;$('snap').onclick=()=>{snap=!snap;$('snap').classList.toggle('active',snap);$('snap').setAttribute('aria-pressed',String(snap));};$('zoom-out').onclick=()=>{zoom=clamp(zoom/1.25,.25,4);render();};$('zoom-in').onclick=()=>{zoom=clamp(zoom*1.25,.25,4);render();};
 $('split').onclick=()=>{try{const c=locate(state,selectedClip);if(c)setState(splitClip(state,c.clip.id,engine.time(),engine.buffers.get(c.clip.src)));}catch(e){report(e);}};$('duplicate').onclick=()=>{try{const c=locate(state,selectedClip);if(c)setState(duplicateClip(state,c.clip.id,engine.buffers.get(c.clip.src)));}catch(e){report(e);}};$('delete-clip').onclick=()=>{const n=structuredClone(state),f=locate(n,selectedClip);if(f){f.track.clips=f.track.clips.filter(c=>c.id!==selectedClip);selectedClip=null;setState(n);}};
 $('undo').onclick=()=>{const next=history.undo(state);if(next)setState(next,{historyRecord:false});};$('redo').onclick=()=>{const next=history.redo(state);if(next)setState(next,{historyRecord:false});};
 $('toggle-mixer').onclick=()=>{const panel=document.querySelector('.mixer-panel');const collapsed=panel.classList.toggle('collapsed');$('toggle-mixer').textContent=collapsed?'Expand':'Collapse';$('toggle-mixer').setAttribute('aria-expanded',String(!collapsed));};
+$('backup-input').onchange=e=>{const file=e.target.files?.[0];e.target.value='';restoreFile(file);};
 $('import-main').onclick=$('import-side').onclick=$('dropzone').onclick=()=>$('file-input').click();$('file-input').onchange=e=>{files([...e.target.files]);e.target.value='';};
 $('dropzone').addEventListener('dragover',e=>{e.preventDefault();$('dropzone').classList.add('dragging');});$('dropzone').addEventListener('dragleave',()=>$('dropzone').classList.remove('dragging'));$('dropzone').addEventListener('drop',e=>{e.preventDefault();$('dropzone').classList.remove('dragging');files([...e.dataTransfer.files]);});
 window.addEventListener('keydown',e=>{
@@ -242,5 +362,5 @@ window.addEventListener('keydown',e=>{
  if(dialog.open||['INPUT','TEXTAREA','SELECT','BUTTON'].includes(document.activeElement?.tagName))return;
  if(e.code==='Space'){e.preventDefault();$('play').click();}else if(e.key.toLowerCase()==='s')$('split').click();else if(e.key==='Delete')$('delete-clip').click();
 });
-window.addEventListener('beforeunload',e=>{if(dirty){e.preventDefault();e.returnValue='';}});window.addEventListener('resize',()=>renderTimeline());
-withBusy(async()=>{await openProject({id:'demo',mode:'local'});requestAnimationFrame(tick);});
+window.addEventListener('beforeunload',e=>{if(dirty&&(session.mode==='cloud'||!draftStored)){e.preventDefault();e.returnValue='';}});window.addEventListener('resize',()=>renderTimeline());
+withBusy(async()=>{let key='demo';try{key=localStorage.getItem('sw-last-local-project')||'demo';}catch{}try{await openProject({id:key,mode:'local'});}catch(e){if(key==='demo')throw e;await openProject({id:'demo',mode:'local'});}requestAnimationFrame(tick);});

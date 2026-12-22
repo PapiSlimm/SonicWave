@@ -1,3 +1,4 @@
+import {validatePattern,patternDuration,MIDI_SOURCE} from './synth.js';
 export const COLORS=['#8469ff','#45c9d1','#ed9a58','#df77b2','#5d93ff','#88c985'];
 export const MAX_TRACKS=64,MAX_CLIPS=128,MAX_SECONDS=3600;
 export const clamp=(n,min,max)=>Math.max(min,Math.min(max,n));
@@ -15,11 +16,12 @@ export function normalize(raw={},name='Untitled session',bpm=120){
   clips:(Array.isArray(t.clips)?t.clips:[]).slice(0,MAX_CLIPS).map(c=>({id:String(c.id||id()),src:String(c.src||''),name:String(c.name||t.name||'Audio clip').slice(0,120),
    startTime:bounded(c.startTime,typeof c.startMs==='number'?clamp(c.startMs/1000,0,MAX_SECONDS):0,0,MAX_SECONDS),
    sourceOffsetSec:bounded(c.sourceOffsetSec,0,0,MAX_SECONDS),
-   ...(Number.isFinite(c.durationSec)?{durationSec:bounded(c.durationSec,1,.01,MAX_SECONDS)}:{})
+   ...(Number.isFinite(c.durationSec)?{durationSec:bounded(c.durationSec,1,.01,MAX_SECONDS)}:{}),
+   ...(c.midi?{midi:validatePattern(c.midi)}:{})
   }))
  }))};
 }
-export function clipDuration(c,buffer){return Math.max(0,Math.min(c.durationSec??(buffer?.duration??2),buffer?buffer.duration-(c.sourceOffsetSec||0):Infinity,MAX_SECONDS-c.startTime));}
+export function clipDuration(c,buffer){return Math.max(0,Math.min(c.durationSec??(buffer?.duration??(c.midi?patternDuration(c.midi):2)),buffer?buffer.duration-(c.sourceOffsetSec||0):Infinity,MAX_SECONDS-c.startTime));}
 export function projectLength(state,buffers){return state.tracks.reduce((end,t)=>t.clips.reduce((v,c)=>Math.max(v,c.startTime+clipDuration(c,buffers.get(c.src))),end),0);}
 export function activeTracks(state){const any=state.tracks.some(t=>t.solo&&!t.muted);return state.tracks.filter(t=>!t.muted&&(!any||t.solo));}
 export function locate(state,clipId){for(const t of state.tracks){const c=t.clips.find(c=>c.id===clipId);if(c)return {track:t,clip:c};}return null;}

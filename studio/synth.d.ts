@@ -1,0 +1,11 @@
+export type Instrument='keys'|'bass'|'pluck'|'pad';
+export type MidiNote={pitch:number;step:number;length:number;velocity:number};
+export type MidiPattern={instrument:Instrument;bpm:number;steps:number;notes:MidiNote[]};
+export const INSTRUMENTS:readonly Instrument[];
+export const MIDI_RATE:number;
+export const MIDI_SOURCE:RegExp;
+export function validatePattern(p:unknown):MidiPattern;
+export function patternDuration(p:MidiPattern):number;
+export function patternWork(p:MidiPattern):number;
+export function renderMidi(p:MidiPattern):{data:Float32Array;sampleRate:number;duration:number};
+export function midiWav(p:MidiPattern):Uint8Array;

@@ -24,6 +24,8 @@
    <div class="section-caption">WORKSPACE</div>
    <button class="nav-item selected" id="nav-arrange"><span class="nav-symbol">▤</span> Arrangement</button>
    <button class="nav-item" id="nav-projects"><span class="nav-symbol">▣</span> Projects</button>
+   <button class="nav-item" id="nav-midi"><span class="nav-symbol">♫</span> MIDI / Instruments</button>
+   <button class="nav-item" id="nav-setup"><span class="nav-symbol">⚙</span> Audio setup</button>
    <button class="nav-item" id="nav-ai"><span class="nav-symbol ai-symbol">✦</span> AI Music</button>
    <button class="nav-item" id="nav-share"><span class="nav-symbol">♧</span> Collaborate</button>
    <div class="side-divider"></div>
@@ -38,7 +40,7 @@
   <div class="connection"><span id="connection-dot" class="connection-dot"></span><div><strong id="connection-label">Local audio engine</strong><small id="connection-detail">Audio stays on this device</small></div></div>
  </aside>
  <section class="center">
-  <div class="arrangement-header"><div><h1>Arrangement</h1><span id="track-summary">0 tracks · 0 clips</span></div><div class="arrange-tools"><button id="import-main" class="button">Import</button><button id="projects-main" class="button mobile-projects">Projects</button><button id="add-track" class="button"><span>＋</span> Track</button><button id="snap" class="button compact active" aria-pressed="true" title="Snap to sixteenth-note grid">Snap</button><div class="zoom-controls"><button id="zoom-out" class="icon-btn" aria-label="Zoom out">−</button><span id="zoom-label">100%</span><button id="zoom-in" class="icon-btn" aria-label="Zoom in">+</button></div></div></div>
+  <div class="arrangement-header"><div><h1>Arrangement</h1><span id="track-summary">0 tracks · 0 clips</span></div><div class="arrange-tools"><button id="import-main" class="button">Import</button><button id="projects-main" class="button mobile-projects">Projects</button><button id="add-midi" class="button">+ MIDI</button><button id="add-track" class="button"><span>＋</span> Track</button><button id="snap" class="button compact active" aria-pressed="true" title="Snap to sixteenth-note grid">Snap</button><div class="zoom-controls"><button id="zoom-out" class="icon-btn" aria-label="Zoom out">−</button><span id="zoom-label">100%</span><button id="zoom-in" class="icon-btn" aria-label="Zoom in">+</button></div></div></div>
   <div id="timeline-scroll" class="timeline-scroll" tabindex="0" aria-label="Multitrack timeline"><div id="timeline" class="timeline"></div></div>
   <div class="edit-bar"><div><button id="split" class="button compact" title="Split at playhead (S)">✂ Split</button><button id="duplicate" class="button compact">▣ Duplicate</button><button id="delete-clip" class="button compact danger-hover">Delete clip</button></div><small id="edit-hint">Drag clips to move · click ruler to seek</small></div>
   <section class="mixer-panel" aria-label="Mixing console"><div class="mixer-title"><div><h2>Mixing console</h2><span>Channel gain · stereo balance · solo / mute</span></div><button id="toggle-mixer" class="button compact" aria-expanded="true">Collapse</button></div><div id="mixer" class="mixer"></div></section>
@@ -46,11 +48,12 @@
  <aside class="inspector">
   <div class="inspector-head"><h2>Inspector</h2><span id="inspector-type">Audio clip</span></div>
   <div id="inspector-body"></div>
-  <div class="inspector-foot"><strong>Audio engine</strong><div><span>Sample rate</span><span>48 kHz</span></div><div><span>Export</span><span>WAV</span></div><div><span>Mode</span><span id="engine-mode">Browser</span></div></div>
+  <div class="inspector-foot"><strong>Audio engine</strong><div><span>Sample rate</span><span id="engine-rate">48 kHz</span></div><div><span>Export</span><span>WAV</span></div><div><span>Mode</span><span id="engine-mode">Browser</span></div></div>
  </aside>
 </main>
-<footer class="footer"><span id="message" role="status" aria-live="polite">Initializing original demo audio…</span><span class="footer-shortcuts">Space · Play/Pause &nbsp; S · Split &nbsp; Ctrl+S · Save</span><span>SonicWave L100.2</span></footer>
+<footer class="footer"><span id="message" role="status" aria-live="polite">Initializing original demo audio…</span><span class="footer-shortcuts">Space · Play/Pause &nbsp; S · Split &nbsp; Ctrl+S · Save</span><span>SonicWave L100.3</span></footer>
 <input type="file" id="file-input" accept="audio/*,.wav,.mp3,.m4a,.flac,.ogg,.webm" hidden multiple>
+<input type="file" id="backup-input" accept=".swproject,application/json" hidden>
 <dialog id="dialog"><div class="dialog-head"><h2 id="dialog-title"></h2><button id="dialog-close" aria-label="Close dialog">×</button></div><div id="dialog-content"></div></dialog>
 <template id="empty-template"><div class="empty-track">Drop audio here or use Import audio</div></template>
 <script type="module" src="app.js"></script>
