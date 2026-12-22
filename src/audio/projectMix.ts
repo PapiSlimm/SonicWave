@@ -19,6 +19,7 @@
  */
 import type { ProjectMix, Track, Clip } from "./renderCommand.ts";
 import { MIDI_SOURCE, validatePattern, patternDuration, patternWork, type MidiPattern } from "../../studio/synth.js";
+import { validateEffects, validateAutomation } from "../../studio/dsp.js";
 
 /** Whole-project synthesis budget for embedded MIDI (render CPU is bounded). */
 export function midiBudgetOk(patterns: MidiPattern[]): boolean {
@@ -105,6 +106,19 @@ const ALLOWED_RATES = new Set([44100, 48000, 88200, 96000]);
  * storage key (`uploads/<uid>/<file>`) or `ai:<id>`; the storage adapter knows
  * how to fetch both. Throws MediaOwnershipError on the first disallowed clip.
  */
+function safeEffects(v: unknown, master: boolean) {
+  try { return validateEffects(v, master); } catch { throw new MediaOwnershipError("invalid effects"); }
+}
+function safeAutomation(v: unknown) {
+  try { return validateAutomation(v); } catch { throw new MediaOwnershipError("invalid automation"); }
+}
+function dspFields(t: any, master: boolean) {
+  return {
+    ...(t?.effects !== undefined ? { effects: safeEffects(t.effects, master) } : {}),
+    ...(t?.automation !== undefined ? { automation: safeAutomation(t.automation) } : {}),
+  };
+}
+
 export function buildProjectMix(state: unknown, policy: MixPolicy): ProjectMix {
   const s = (state ?? {}) as any;
   const tracks: Track[] = [];
@@ -158,6 +172,7 @@ export function buildProjectMix(state: unknown, policy: MixPolicy): ProjectMix {
       muted: t?.muted === true,
       solo: t?.solo === true,
       pan: clamp(num(t?.pan, 0), -1, 1),
+      ...dspFields(t, false),
       clips,
     });
   }
@@ -168,5 +183,7 @@ export function buildProjectMix(state: unknown, policy: MixPolicy): ProjectMix {
     tracks,
     sampleRate: ALLOWED_RATES.has(rate) ? rate : 48000,
     masterGainDb: clamp(num(s.masterGainDb, 0), -60, 12),
+    ...(s.masterEffects !== undefined ? { masterEffects: safeEffects(s.masterEffects, true) } : {}),
+    ...(s.masterAutomation !== undefined ? { masterAutomation: safeAutomation(s.masterAutomation) } : {}),
   };
 }

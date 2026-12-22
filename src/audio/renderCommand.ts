@@ -9,6 +9,7 @@ import { execFileSync } from "node:child_process";
  * unit-tested without spawning ffmpeg. The worker (renderWorker.ts) runs it.
  */
 
+import type { Effects, Automation } from "../../studio/dsp.js";
 import type { MidiPattern } from "../../studio/synth.js";
 
 export interface Clip {
@@ -25,12 +26,16 @@ export interface Track {
   muted?: boolean;
   solo?:boolean;
   pan?:number; // stereo balance, -1 left, +1 right
+  effects?:Effects;
+  automation?:Automation;
   clips: Clip[];
 }
 export interface ProjectMix {
   tracks: Track[];
   sampleRate?: number; // default 48000
   masterGainDb?: number; // default 0
+  masterEffects?:Effects;
+  masterAutomation?:Automation;
 }
 
 export interface MixPlan {
@@ -130,4 +135,22 @@ export function buildMixArgs(project: ProjectMix, outputPath: string): MixPlan {
     "-y", outputPath,
   ];
   return { inputs, args, outputPath };
+}
+
+/** Dry stereo bus for the shared DSP path. No gain, pan, limiter or effects
+ * here: those run exactly once in StereoDSP after clip summing. */
+export function buildDryStemArgs(track:Track,rate:number,end:number,outputPath:string):MixPlan{
+  if(!track.clips.length)throw new Error("Dry stem requires audio");
+  const inputs=track.clips.map(c=>c.src),labels:string[]=[],chains:string[]=[];
+  for(const [i,c] of track.clips.entries()){
+    if(c.durationSec===undefined)throw new Error("DSP requires explicit clip duration");
+    const offset=Math.round((c.sourceOffsetSec??0)*rate),len=Math.max(1,Math.round(c.durationSec*rate)),delay=Math.round(c.startTime*rate);
+    const chain=[`aresample=${rate}`,`atrim=start_sample=${offset}:end_sample=${offset+len}`,"asetpts=PTS-STARTPTS"];
+    if(c.midi)chain.push("pan=stereo|c0=c0|c1=c0");else chain.push("aformat=channel_layouts=stereo");
+    if(delay>0)chain.push(`adelay=${delay}S:all=1`);
+    const label=`[stem${i}]`;chains.push(`[${i}:a]${chain.join(",")}${label}`);labels.push(label);
+  }
+  const fg=chains.join(";")+";"+labels.join("")+`amix=inputs=${labels.length}:normalize=0[out]`;
+  const inputArgs=inputs.flatMap(p=>["-protocol_whitelist","file,pipe","-format_whitelist","wav,mp3,flac,ogg,aiff,mov,matroska,webm,aac","-i",p]);
+  return {inputs,outputPath,args:[...inputArgs,"-filter_complex",fg,"-map","[out]","-t",String(end),"-f","f32le","-c:a","pcm_f32le","-ar",String(rate),"-ac","2","-y",outputPath]};
 }

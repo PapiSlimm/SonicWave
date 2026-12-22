@@ -1,3 +1,4 @@
+import {usesDSP,effectTail,activeDSPTracks,assertDSPBudget} from './dsp.js';
 import {dbGain,projectLength,schedulePlan,clamp,activeTracks} from './model.js';
 export function wavBytes(buffer){
  const channels=Math.min(2,buffer.numberOfChannels),frames=buffer.length,bits=16,dataLength=frames*channels*2;
@@ -17,8 +18,26 @@ function graph(ctx,state,destination){
  }
  return {master,tracks,disconnect(){master.disconnect();for(const t of tracks.values()){t.input.disconnect();t.left.disconnect();t.right.disconnect();}}};
 }
+const worklets=new WeakMap();
+async function loadDSP(ctx){
+ if(!ctx.audioWorklet||typeof AudioWorkletNode==='undefined')throw Error('Effects require AudioWorklet on HTTPS or localhost and a supported browser');
+ let promise=worklets.get(ctx);if(!promise){promise=ctx.audioWorklet.addModule(new URL('./dsp-worklet.js',import.meta.url));worklets.set(ctx,promise);promise.catch(()=>worklets.delete(ctx));}
+ await promise;
+}
+function advancedGraph(ctx,state,destination,anchor,pos,onError){
+ const anchorFrame=Math.round(anchor*ctx.sampleRate);
+ const node=(effects,automation,gainDb,pan,master=false)=>{
+  const n=new AudioWorkletNode(ctx,'sonicwave-dsp',{numberOfInputs:1,numberOfOutputs:1,outputChannelCount:[2],channelCount:2,channelCountMode:'explicit',channelInterpretation:'speakers',processorOptions:{effects,automation,gainDb,pan,master,anchorFrame,startSeconds:pos}});
+  n.onprocessorerror=()=>onError?.(Error('Audio DSP processor failed'));return n;
+ };
+ const master=node(state.masterEffects,state.masterAutomation,state.masterGainDb,0,true);master.connect(destination);
+ const tracks=new Map();
+ for(const t of activeDSPTracks(state)){const input=ctx.createGain();input.channelCount=2;input.channelCountMode='explicit';input.channelInterpretation='speakers';const fx=node(t.effects,t.automation,t.gainDb,t.pan);input.connect(fx);fx.connect(master);tracks.set(t.id,{input,fx});}
+ return {master,tracks,disconnect(){master.disconnect();for(const t of tracks.values()){t.input.disconnect();t.fx.disconnect();}}};
+}
 export class AudioEngine{
- constructor(){this.ctx=null;this.buffers=new Map();this.sources=[];this.playing=false;this.position=0;this.anchor=0;this.graph=null;this.analyser=null;this.generation=0;this.meterData=new Float32Array(512);}
+ constructor(){this.ctx=null;this.buffers=new Map();this.sources=[];this.playing=false;this.position=0;this.anchor=0;this.graph=null;this.analyser=null;this.generation=0;this.meterData=new Float32Array(512);this.dspError=null;}
+ duration(state){if(!usesDSP(state))return projectLength(state,this.buffers);const end=projectLength({...state,tracks:activeDSPTracks(state)},this.buffers);return end>0?end+effectTail(state):0;}
  context(){return this.ctx??=new (window.AudioContext||window.webkitAudioContext)({latencyHint:"interactive"});}
  async decode(blob){if(blob.size>100*1024**2)throw Error('Audio file exceeds the 100 MB studio limit');const b=await this.context().decodeAudioData(await blob.arrayBuffer());if(b.duration>600)throw Error('Audio source exceeds 10 minutes');return b;}
  add(key,buffer){const current=[...this.buffers.values()].reduce((n,b)=>n+b.length*b.numberOfChannels*4,0);if(!this.buffers.has(key)&&current+buffer.length*buffer.numberOfChannels*4>256*1024**2)throw Error('Decoded audio memory limit reached');this.buffers.set(key,buffer);}
@@ -26,17 +45,25 @@ export class AudioEngine{
  time(){return this.playing?this.position+Math.max(0,this.context().currentTime-this.anchor):this.position;}
  pause(){this.generation++;this.position=this.time();this.playing=false;for(const s of this.sources){try{s.stop();s.disconnect();}catch{}}this.sources=[];this.graph?.disconnect();this.graph=null;this.analyser?.disconnect();this.analyser=null;}
  stop(){this.pause();this.position=0;}
- async play(state,pos=this.position){this.pause();const generation=this.generation,ctx=this.context();await ctx.resume();if(generation!==this.generation)return false;
-  this.position=clamp(pos,0,projectLength(state,this.buffers));this.anchor=ctx.currentTime+.035;
-  this.analyser=ctx.createAnalyser();this.analyser.fftSize=512;this.analyser.connect(ctx.destination);this.graph=graph(ctx,state,this.analyser);
-  const plan=schedulePlan(state,this.buffers,this.position);if(!plan.length){this.graph.disconnect();this.graph=null;this.analyser.disconnect();this.analyser=null;return false;}
+ async play(state,pos=this.position){this.pause();this.dspError=null;const generation=this.generation,ctx=this.context(),advanced=usesDSP(state);await ctx.resume();
+  if(advanced){const end=projectLength({...state,tracks:activeDSPTracks(state)},this.buffers);assertDSPBudget(state,end,ctx.sampleRate);await loadDSP(ctx);}
+  if(generation!==this.generation)return false;
+  this.position=clamp(pos,0,this.duration(state));this.anchor=Math.ceil((ctx.currentTime+.05)*ctx.sampleRate)/ctx.sampleRate;
+  const plan=schedulePlan(state,this.buffers,this.position);if(!plan.length)return false;
+  this.analyser=ctx.createAnalyser();this.analyser.fftSize=512;this.analyser.connect(ctx.destination);
+  this.graph=advanced?advancedGraph(ctx,state,this.analyser,this.anchor,this.position,e=>{if(generation===this.generation)this.dspError=e;}):graph(ctx,state,this.analyser);
   for(const clip of plan){const s=ctx.createBufferSource();s.buffer=this.buffers.get(clip.src);s.connect(this.graph.tracks.get(clip.trackId).input);s.start(this.anchor+clip.when,clip.offset,clip.duration);this.sources.push(s);}this.playing=true;return true;
  }
  async export(state){
-  const end=projectLength(state,this.buffers);if(end<=0)throw Error('Add audio before exporting');if(end>180)throw Error('Local export supports sessions up to 3 minutes; use cloud render for longer projects');
-  const sampleRate=state.sampleRate||48000;const ctx=new OfflineAudioContext(2,Math.max(1,Math.ceil(end*sampleRate)),sampleRate);const g=graph(ctx,state,ctx.destination);
+  const end=projectLength(state,this.buffers);if(end<=0)throw Error('Add audio before exporting');
+  const advanced=usesDSP(state),sampleRate=state.sampleRate||48000,dryEnd=advanced?projectLength({...state,tracks:activeDSPTracks(state)},this.buffers):end;
+  if(advanced)assertDSPBudget(state,dryEnd,sampleRate);else if(end>180)throw Error('Local export supports sessions up to 3 minutes; use cloud render for longer projects');
+  const duration=advanced?(dryEnd>0?dryEnd+effectTail(state):1):end;
+  const ctx=new OfflineAudioContext(2,Math.max(1,Math.ceil(duration*sampleRate)),sampleRate);let error=null;
+  if(advanced)await loadDSP(ctx);
+  const g=advanced?advancedGraph(ctx,state,ctx.destination,0,0,e=>{error=e;}):graph(ctx,state,ctx.destination);
   for(const clip of schedulePlan(state,this.buffers)){const s=ctx.createBufferSource();s.buffer=this.buffers.get(clip.src);s.connect(g.tracks.get(clip.trackId).input);s.start(clip.when,clip.offset,clip.duration);}
-  const result=await ctx.startRendering();return new Blob([wavBytes(result)],{type:'audio/wav'});
+  const result=await ctx.startRendering();g.disconnect();if(error)throw error;return new Blob([wavBytes(result)],{type:'audio/wav'});
  }
  meter(){if(!this.analyser)return 0;const data=this.meterData;this.analyser.getFloatTimeDomainData(data);return Math.min(1,Math.sqrt(data.reduce((sum,x)=>sum+x*x,0)/data.length)*3);}
 }

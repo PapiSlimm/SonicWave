@@ -1,3 +1,4 @@
+import {validateEffects,validateAutomation,usesDSP,assertDSPBudget,activeDSPTracks} from './dsp.js';
 import {validatePattern,patternDuration,patternWork,MIDI_SOURCE} from './synth.js';
 import {id,normalize,MAX_TRACKS,MAX_CLIPS} from './model.js';
 export const MAX_BACKUP_BYTES=64*1024**2;
@@ -9,9 +10,10 @@ function b64ToBytes(base64){if(typeof base64!=='string'||base64.length>4*Math.ce
 export async function sha256(bytes){return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),b=>b.toString(16).padStart(2,'0')).join('');}
 export function validateBackupState(raw){
  if(!raw||!text(raw.name,100)||!Number.isInteger(raw.bpm)||!num(raw.bpm,40,240)||!num(raw.masterGainDb,-96,18)||![44100,48000,96000].includes(raw.sampleRate)||!Array.isArray(raw.tracks)||raw.tracks.length>MAX_TRACKS)fail('Invalid backup project');
+ if(raw.masterEffects!==undefined)validateEffects(raw.masterEffects,true);if(raw.masterAutomation!==undefined)validateAutomation(raw.masterAutomation);
  const tids=new Set(),cids=new Set(),patterns=new Map();let total=0,notes=0,seconds=0,work=0;
  for(const t of raw.tracks){
-  if(!t||!text(t.id,128)||tids.has(t.id)||!text(t.name,120)||!num(t.gainDb,-96,18)||!num(t.pan,-1,1)||typeof t.muted!=='boolean'||typeof t.solo!=='boolean'||!Array.isArray(t.clips))fail('Invalid backup track');tids.add(t.id);
+  if(!t||!text(t.id,128)||tids.has(t.id)||!text(t.name,120)||!num(t.gainDb,-96,18)||!num(t.pan,-1,1)||typeof t.muted!=='boolean'||typeof t.solo!=='boolean'||!Array.isArray(t.clips))fail('Invalid backup track');tids.add(t.id);if(t.effects!==undefined)validateEffects(t.effects);if(t.automation!==undefined)validateAutomation(t.automation);
   for(const c of t.clips){
    if(++total>MAX_CLIPS||!c||!text(c.id,128)||cids.has(c.id)||!text(c.src,256)||!text(c.name,120)||!num(c.startTime,0,3600)||!num(c.sourceOffsetSec,0,3600)||!num(c.durationSec,.01,3600)||c.startTime+c.durationSec>3600.001||c.sourceOffsetSec+c.durationSec>3600.001)fail('Invalid backup clip');cids.add(c.id);
    if(MIDI_SOURCE.test(c.src)!==!!c.midi)fail('Invalid backup MIDI source');
@@ -20,7 +22,7 @@ export function validateBackupState(raw){
  }
  if(notes>512||seconds>300||work>240)fail('MIDI budget exceeded');
  // Reconstruct allowed fields; no untrusted keys, executable content, URLs, or credentials used.
- return normalize(raw);
+ const state=normalize(raw);if(usesDSP(state))assertDSPBudget(state,activeDSPTracks(state).flatMap(t=>t.clips).reduce((end,c)=>Math.max(end,c.startTime+c.durationSec),0));return state;
 }
 export async function createBackup(raw,getBlob){
  const state=validateBackupState(raw),assets=[];let size=0;

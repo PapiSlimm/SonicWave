@@ -1,0 +1,58 @@
+# Only for disposable, isolated local/CI testing. No host ports or bind mounts.
+services:
+  dpg-sonicwave-test:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: sonicwave
+      POSTGRES_PASSWORD: acceptance-test-only
+      POSTGRES_DB: sonicwave
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sonicwave -d sonicwave"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    networks: [isolated]
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    networks: [isolated]
+  s3:
+    # Test-only S3 compatible service; allow a reviewed pinned image override.
+    image: ${MINIO_ACCEPTANCE_IMAGE:-minio/minio:latest}
+    command: ["server", "/data"]
+    environment:
+      MINIO_ROOT_USER: sonicwave-test
+      MINIO_ROOT_PASSWORD: sonicwave-test-only-password
+    networks: [isolated]
+  app:
+    build:
+      context: .
+      target: acceptance
+    environment:
+      NODE_ENV: production
+      PORT: "8080"
+      DATABASE_URL: postgres://sonicwave:acceptance-test-only@dpg-sonicwave-test:5432/sonicwave
+      DATABASE_SSL_MODE: disable
+      REDIS_URL: redis://redis:6379
+      JWT_SECRET: disposable-acceptance-secret-never-for-production
+      CORS_ORIGINS: http://localhost:8080
+      STORAGE_BUCKET: sonicwave-acceptance
+      AWS_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: sonicwave-test
+      AWS_SECRET_ACCESS_KEY: sonicwave-test-only-password
+      AWS_ENDPOINT_URL: http://s3:9000
+    depends_on:
+      dpg-sonicwave-test:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      s3:
+        condition: service_started
+    networks: [isolated]
+networks:
+  isolated:
+    internal: true

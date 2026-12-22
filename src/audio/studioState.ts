@@ -8,9 +8,12 @@
  */
 import { z } from "zod";
 import { classifyClipSource, midiBudgetOk, type MixPolicy } from "./projectMix.ts";
+import { validateEffects, validateAutomation, usesDSP, assertDSPBudget, activeDSPTracks, type Effects, type Automation } from "../../studio/dsp.js";
 import { MIDI_SOURCE, validatePattern, patternDuration, type MidiPattern } from "../../studio/synth.js";
 
 const finite = z.number().finite();
+const effects = (master = false) => z.custom<Effects>((v) => { try { validateEffects(v, master); return v !== undefined; } catch { return false; } }, "Invalid effect rack").transform((v) => validateEffects(v, master));
+const automation = z.custom<Automation>((v) => { try { validateAutomation(v); return v !== undefined; } catch { return false; } }, "Invalid automation").transform(validateAutomation);
 const midiNote = z.object({
   pitch: z.number().int().min(24).max(96), step: z.number().int(), length: z.number().int(), velocity: z.number().int().min(1).max(127),
 });
@@ -38,12 +41,16 @@ const track = z.object({
   pan: finite.min(-1).max(1).optional(),
   muted: z.boolean().optional(),
   solo: z.boolean().optional(),
+  effects: effects().optional(),
+  automation: automation.optional(),
   clips: z.array(clip).max(128),
 });
 const schema = z.object({
   name: z.string().trim().min(1).max(100).optional(),
   bpm: z.number().int().min(40).max(240).optional(),
   masterGainDb: finite.min(-96).max(18).optional(),
+  masterEffects: effects(true).optional(),
+  masterAutomation: automation.optional(),
   sampleRate: z.union([z.literal(44100), z.literal(48000), z.literal(96000)]).optional(),
   tracks: z.array(track).max(64),
 }).superRefine((p, ctx) => {
@@ -69,6 +76,16 @@ const schema = z.object({
       ctx.addIssue({ code: "custom", message: "midi_trim_out_of_range" });
   }
   if (!midiBudgetOk(used)) ctx.addIssue({ code: "custom", message: "midi_budget" });
+  // DSP arrangements (effects/automation) need explicit durations and must fit the bounded render budget.
+  if (usesDSP(p as any)) {
+    const dspClips = activeDSPTracks(p as any).flatMap((t: any) => t.clips);
+    if (dspClips.some((c: any) => c.durationSec === undefined)) ctx.addIssue({ code: "custom", message: "dsp_duration_required" });
+    else {
+      try {
+        assertDSPBudget(p as any, dspClips.reduce((end: number, c: any) => Math.max(end, (c.startTime ?? (c.startMs ?? 0) / 1000) + (c.durationSec ?? 0)), 0));
+      } catch { ctx.addIssue({ code: "custom", message: "dsp_budget" }); }
+    }
+  }
   for (const c of clips) {
     const start = c.startTime ?? (c.startMs ?? 0) / 1000;
     if (start + (c.durationSec ?? 0) > 3600.001 || (c.sourceOffsetSec ?? 0) + (c.durationSec ?? 0) > 3600.001)

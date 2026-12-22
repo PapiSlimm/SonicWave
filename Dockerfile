@@ -32,3 +32,9 @@ EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
   CMD node -e "fetch('http://localhost:'+(process.env.PORT||8080)+'/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
 CMD ["node", "dist/server.cjs"]
+
+# Separate optional test image (disposable acceptance). The final default target remains production.
+FROM runtime AS acceptance
+COPY scripts/cloud-smoke.mjs ./scripts/cloud-smoke.mjs
+
+FROM runtime AS production

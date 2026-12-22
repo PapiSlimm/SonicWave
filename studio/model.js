@@ -1,3 +1,4 @@
+import {validateEffects,validateAutomation} from './dsp.js';
 import {validatePattern,patternDuration,MIDI_SOURCE} from './synth.js';
 export const COLORS=['#8469ff','#45c9d1','#ed9a58','#df77b2','#5d93ff','#88c985'];
 export const MAX_TRACKS=64,MAX_CLIPS=128,MAX_SECONDS=3600;
@@ -10,9 +11,11 @@ const bounded=(value,fallback,lo,hi)=>Number.isFinite(value)?clamp(value,lo,hi):
 export function normalize(raw={},name='Untitled session',bpm=120){
  return {...blank(name),name:String(raw.name||name).slice(0,100),bpm:Math.round(bounded(raw.bpm,bpm,40,240)),masterGainDb:bounded(raw.masterGainDb,-3,-96,18),
  sampleRate:[44100,48000,96000].includes(raw.sampleRate)?raw.sampleRate:48000,
+ ...(raw.masterEffects!==undefined?{masterEffects:validateEffects(raw.masterEffects,true)}:{}),...(raw.masterAutomation!==undefined?{masterAutomation:validateAutomation(raw.masterAutomation)}:{}),
  tracks:(Array.isArray(raw.tracks)?raw.tracks:[]).slice(0,MAX_TRACKS).map((t,i)=>({
   id:String(t.id||id()),name:String(t.name||'Track '+(i+1)).slice(0,120),color:COLORS.includes(t.color)?t.color:COLORS[i%COLORS.length],
   gainDb:bounded(t.gainDb,0,-96,18),pan:bounded(t.pan,0,-1,1),muted:!!t.muted,solo:!!t.solo,
+  ...(t.effects!==undefined?{effects:validateEffects(t.effects)}:{}),...(t.automation!==undefined?{automation:validateAutomation(t.automation)}:{}),
   clips:(Array.isArray(t.clips)?t.clips:[]).slice(0,MAX_CLIPS).map(c=>({id:String(c.id||id()),src:String(c.src||''),name:String(c.name||t.name||'Audio clip').slice(0,120),
    startTime:bounded(c.startTime,typeof c.startMs==='number'?clamp(c.startMs/1000,0,MAX_SECONDS):0,0,MAX_SECONDS),
    sourceOffsetSec:bounded(c.sourceOffsetSec,0,0,MAX_SECONDS),

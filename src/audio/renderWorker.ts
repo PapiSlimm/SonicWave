@@ -11,6 +11,8 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { buildMixArgs, type ProjectMix } from "./renderCommand.ts";
+import { usesDSP } from "../../studio/dsp.js";
+import { renderDSP } from "./dspRender.ts";
 import { midiWav } from "../../studio/synth.js";
 import { randomUUID } from "node:crypto";
 
@@ -83,8 +85,12 @@ export async function runRender(
     await deps.onProgress?.(25);
 
     const outPath = path.join(workDir, `${jobId}-master.wav`);
-    const plan = buildMixArgs(mix, outPath);
-    await runFfmpeg(ffmpeg, plan.args);
+    if (usesDSP(mix)) {
+      await renderDSP(mix, workDir, outPath, (args) => runFfmpeg(ffmpeg, args), deps.onProgress);
+    } else {
+      const plan = buildMixArgs(mix, outPath);
+      await runFfmpeg(ffmpeg, plan.args);
+    }
     await deps.onProgress?.(80);
 
     const stat = await fs.stat(outPath);

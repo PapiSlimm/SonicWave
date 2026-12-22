@@ -2,6 +2,7 @@ import {Api} from './api.js';
 import {AudioEngine,wavBytes} from './engine.js';
 import {INSTRUMENTS,MIDI_SOURCE,validatePattern,patternDuration,patternWork,midiBuffer} from './synth.js';
 import {createBackup,readBackup} from './backup.js';
+import {defaultEffects,validateEffects,validateAutomation,usesDSP,assertDSPBudget,activeDSPTracks,LANES,automationValue,setAutomationPoint} from './dsp.js';
 import * as local from './local.js';
 import {blank,newTrack,normalize,History,locate,moveClip,splitClip,trimClip,duplicateClip,clipDuration,projectLength,quantize,formatTime,id,clamp,MAX_CLIPS,MAX_TRACKS,activeTracks} from './model.js';
 const $=s=>document.getElementById(s),el=(tag,cls,text)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n;};
@@ -22,13 +23,19 @@ function syncStatus(){
 function guardSwitch(){return !recording&&!recordPending&&!busy&&!saving&&(!dirty||confirm(session.mode==='local'?'Leave session? A local recovery draft is kept when available.':'Discard unsaved cloud changes?'));}
 async function withBusy(work){if(busy||recording||recordPending)return;busy=true;syncStatus();try{await work();}catch(e){report(e);}finally{busy=false;syncStatus();}}
 function setState(next,{historyRecord=true}={}){
- if(recording||recordPending){message('Stop recording before editing the arrangement',true);return;}
- prepareMidi(next);
+ if(recording||recordPending){message('Stop recording before editing the arrangement',true);return false;}
+ try{
+  if(usesDSP(next)){const active=activeDSPTracks(next),clips=active.flatMap(t=>t.clips);
+   for(const c of clips)if(!Number.isFinite(c.durationSec)){const b=engine.buffers.get(c.src);if(!b)throw Error('Load all active audio before enabling DSP');c.durationSec=clipDuration(c,b);}
+   assertDSPBudget(next,clips.reduce((n,c)=>Math.max(n,c.startTime+c.durationSec),0),next.sampleRate||48000);
+  }
+  prepareMidi(next);
+ }catch(e){report(e);if(dialog.open)dialogError(errorText(e));return false;}
  if(historyRecord)history.record(state);
  const playing=engine.playing,position=engine.time();engine.pause();
  state=next;dirty=true;revision++;if(!state.tracks.some(t=>t.id===selectedTrack))selectedTrack=state.tracks[0]?.id??null;
  if(!locate(state,selectedClip))selectedClip=null;render();queueDraft();
- if(playing)start(position).catch(report);
+ if(playing)start(position).catch(report);return true;
 }
 function updateTrack(tid,patch){const next=structuredClone(state);const t=next.tracks.find(v=>v.id===tid);if(!t)return;Object.assign(t,patch);setState(next);}
 function addTrack(){if(state.tracks.length>=MAX_TRACKS)return report(Error('Track limit reached'));const next=structuredClone(state);const t=newTrack('Audio '+(state.tracks.length+1),state.tracks.length);next.tracks.push(t);selectedTrack=t.id;selectedClip=null;setState(next);}
@@ -38,7 +45,7 @@ function addClip(key,name,buffer,at=null,precise=false){
  const next=structuredClone(state);if(next.tracks.reduce((n,t)=>n+t.clips.length,0)>=MAX_CLIPS)throw Error('Clip limit reached');
  const t=ensureSelectedTrack(next);const position=at??(t.clips.length?Math.max(...t.clips.map(c=>c.startTime+clipDuration(c,engine.buffers.get(c.src)))):engine.time());
  const clip={id:id(),src:key,name:String(name).slice(0,120),startTime:clamp(quantize(position,state.bpm,!precise&&snap),0,3600-buffer.duration),sourceOffsetSec:0,durationSec:buffer.duration};
- t.clips.push(clip);selectedClip=clip.id;names.set(key,clip.name);setState(next);
+ t.clips.push(clip);selectedClip=clip.id;names.set(key,clip.name);if(!setState(next))throw Error('Clip exceeds active DSP or project limits');
 }
 async function importFile(file,at=null,precise=false){
  if(file.size>100*1024**2)throw Error('Studio import limit is 100 MB');
@@ -59,10 +66,10 @@ function drawWave(canvas,clip,buffer,color){
  if(!len)return;const mid=h/2;ctx.globalAlpha=.85;ctx.fillRect(0,mid,w,1);
  for(let x=0;x<w;x++){let a=0,b=0;const from=start+Math.floor(x*len/w),to=Math.min(data.length,start+Math.max(Math.floor((x+1)*len/w),Math.floor(x*len/w)+1));const stride=Math.max(1,Math.floor((to-from)/30));for(let i=from;i<to;i+=stride){const s=data[i];if(s>a)a=s;if(s<b)b=s;}ctx.fillRect(x,mid-a*mid,1,Math.max(1,(a-b)*mid));}
 }
-function seek(sec){if(recording||recordPending)return;const pos=clamp(sec,0,Math.max(0,projectLength(state,engine.buffers)));const was=engine.playing;engine.pause();engine.position=pos;if(was)start(pos).catch(report);updateTransport();}
+function seek(sec){if(recording||recordPending)return;const pos=clamp(sec,0,Math.max(0,engine.duration(state)));const was=engine.playing;engine.pause();engine.position=pos;if(was)start(pos).catch(report);updateTransport();}
 function renderTimeline(){
  const left=timeline.parentElement.scrollLeft,top=timeline.parentElement.scrollTop;
- timeline.replaceChildren();const duration=Math.max(18,projectLength(state,engine.buffers)+4);px=52*zoom;const trackHead=parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--track-head'))||170;
+ timeline.replaceChildren();const duration=Math.max(18,engine.duration(state)+4);px=52*zoom;const trackHead=parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--track-head'))||170;
  const width=Math.max(Math.ceil(duration*px),Math.max(0,timeline.parentElement.clientWidth-trackHead));timeline.style.width=(width+trackHead)+'px';timeline.style.setProperty('--grid-size',(px*60/state.bpm)+'px');
  const rulerRow=el('div','ruler-row'),label=el('div','ruler-label','TRACK / CHANNEL'),ruler=el('div','ruler');ruler.style.width=width+'px';
  const beat=60/state.bpm,step=beat*4*Math.max(1,Math.ceil(duration/beat/4/100));for(let t=0;t<=width/px;t+=step){const marker=el('span','ruler-tick major',String(Math.floor(t/(beat*4))+1));marker.style.left=t*px+'px';ruler.append(marker);if(step*px>100){for(let j=1;j<4;j++){let x=t+j*step/4;if(x<=width/px){const st=el('span','ruler-tick');st.style.left=x*px+'px';ruler.append(st);}}}}
@@ -98,9 +105,9 @@ function slider(label,min,max,step,value,fn){const input=el('input');input.type=
 function renderMixer(){
  const mixer=$('mixer');const scroll=mixer.scrollLeft;mixer.replaceChildren();
  for(const t of [...state.tracks,{id:'master',name:'Master',color:'#4bd4c7',gainDb:state.masterGainDb,pan:0}]){
-  const channel=el('div','channel'+(t.id==='master'?' master':''));const title=el('div','channel-top');const color=el('span','track-color');color.style.background=t.color;title.append(color,el('span','',t.name));channel.append(title);
+  const channel=el('div','channel'+(t.id==='master'?' master':''));const title=el('div','channel-top');const color=el('span','track-color');color.style.background=t.color;title.append(color,el('span','',t.name));const bus=dspTarget(t.id),fxBtn=btn('FX',()=>effectsDialog(t.id),'channel-fx'+(bus?.effects||bus?.automation?' fx-active':''));fxBtn.setAttribute('aria-label','Effects '+t.name);title.append(fxBtn);channel.append(title);
   const pan=el('div','pan-wrap');if(t.id!=='master')pan.append(el('small','','L'),slider('Balance '+t.name,-1,1,.05,t.pan,v=>updateTrack(t.id,{pan:v})),el('small','','R'));else pan.append(el('small','','STEREO OUT'));channel.append(pan);
-  const value=el('output','db-value',t.gainDb.toFixed(1)+' dB'),control=el('div','channel-controls');
+  const value=el('output','db-value',t.gainDb.toFixed(1)+' dB'+(bus?.automation?.gainDb?.length?' AUTO':'')),control=el('div','channel-controls');
   const fader=slider('Gain '+t.name,-60,12,.5,Math.max(-60,t.gainDb),v=>{if(t.id==='master')setState({...state,masterGainDb:v});else updateTrack(t.id,{gainDb:v});});fader.className='fader';fader.addEventListener('input',()=>{value.textContent=Number(fader.value).toFixed(1)+' dB';});control.append(fader);channel.append(control,value);
   if(t.id!=='master'){const toggles=el('div','mixer-toggles');const m=btn('M',()=>updateTrack(t.id,{muted:!t.muted}),t.muted?'on-mute':'');m.setAttribute('aria-label','Mixer mute '+t.name);const s=btn('S',()=>updateTrack(t.id,{solo:!t.solo}),t.solo?'on-solo':'');s.setAttribute('aria-label','Mixer solo '+t.name);toggles.append(m,s);channel.append(toggles);}
   mixer.append(channel);
@@ -121,6 +128,7 @@ function renderInspector(){
  }else box.append(el('p','inspector-note','Select an audio clip to view its timing and trim settings.'));
  if(t){box.append(el('div','inspector-section','CHANNEL'),field('Track name',t.name,'text',v=>updateTrack(t.id,{name:v.slice(0,120)||'Audio track'}),{maxLength:120}),
  field('Track gain (dB)',t.gainDb,'number',v=>updateTrack(t.id,{gainDb:clamp(v,-96,18)}),{min:-96,max:18,step:.5}),field('Stereo balance',t.pan,'number',v=>updateTrack(t.id,{pan:clamp(v,-1,1)}),{min:-1,max:1,step:.05}));
+ box.append(btn('Channel effects',()=>effectsDialog(t.id),'button'),btn('Channel automation',()=>automationDialog(t.id),'button'));
  box.append(btn('Remove track',()=>{if(confirm('Remove this track and its clips?')){setState({...state,tracks:state.tracks.filter(x=>x.id!==t.id)});}},'button compact danger-hover'));}
 }
 function renderLibrary(){
@@ -140,11 +148,11 @@ function updateTransport(){const pos=engine.time(),head=$('playhead');$('time').
 function missingActive(){return activeTracks(state).some(t=>t.clips.some(c=>!engine.buffers.has(c.src)));}
 async function start(pos=engine.position){
  if(missingActive())throw Error('Some active clips are unavailable; reload or mute affected tracks');
- const end=projectLength(state,engine.buffers);if(pos>=end-.01)pos=0;
+ const end=engine.duration(state);if(pos>=end-.01)pos=0;
  if(!await engine.play(state,pos))message('No audible clips at this position');else message('Playing session');updateTransport();
 }
 let loopPending=false;function tick(){
- if(engine.playing){const end=projectLength(state,engine.buffers);if(engine.time()>=end){engine.pause();engine.position=end;if(loop&&!loopPending&&!recording){loopPending=true;start(0).catch(report).finally(()=>{loopPending=false;});}else message('Playback complete');}}
+ if(engine.playing){if(engine.dspError){const e=engine.dspError;engine.pause();report(e);}const end=engine.duration(state);if(engine.time()>=end){engine.pause();engine.position=end;if(loop&&!loopPending&&!recording){loopPending=true;start(0).catch(report).finally(()=>{loopPending=false;});}else message('Playback complete');}}
  updateTransport();requestAnimationFrame(tick);
 }
 async function refreshProjects(){
@@ -197,7 +205,7 @@ async function saveProject(){
  }catch(e){if(e.status===409){remoteNotice=true;message('Save conflict — another editor saved. Download session JSON before reopening.',true);}else report(e);return false;}finally{saving=false;syncStatus();}
 }
 function download(blob,name){const url=URL.createObjectURL(blob),a=el('a');a.href=url;a.download=name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),3000);}
-function showDialog(title,...nodes){stopPreview();dialog.classList.remove('midi-dialog');$('dialog-title').textContent=title;content.replaceChildren(...nodes);if(!dialog.open)dialog.showModal();}
+function showDialog(title,...nodes){stopPreview();dialog.classList.remove('midi-dialog','fx-dialog');$('dialog-title').textContent=title;content.replaceChildren(...nodes);if(!dialog.open)dialog.showModal();}
 function dialogError(text){let e=content.querySelector('.dialog-error');if(!e){e=el('p','dialog-error');content.append(e);}e.textContent=text;}
 // MIDI patterns are immutable sources: editing creates a new source key so split,
 // duplicate, undo and redo never accidentally change another clip.
@@ -244,10 +252,86 @@ function midiDialog(forceNew=false){
    const p=validatePattern(pattern);if(!p.notes.length)throw Error('Add at least one note');const next=structuredClone(state);
    if(editing){const c=locate(next,editing.clip.id)?.clip;if(!c)throw Error('Clip no longer exists');const oldDuration=patternDuration(c.midi);const whole=c.sourceOffsetSec===0&&Math.abs(c.durationSec-oldDuration)<.002;c.src='midi:'+id();c.midi=p;c.sourceOffsetSec=whole?0:Math.min(c.sourceOffsetSec,Math.max(0,patternDuration(p)-.01));c.durationSec=Math.min(whole?patternDuration(p):c.durationSec,patternDuration(p)-c.sourceOffsetSec,3600-c.startTime);if(c.durationSec<.01)throw Error('Pattern does not fit the timeline');}
    else{if(next.tracks.length>=MAX_TRACKS||next.tracks.reduce((n,t)=>n+t.clips.length,0)>=MAX_CLIPS)throw Error('Track or clip limit reached');const t=newTrack(p.instrument[0].toUpperCase()+p.instrument.slice(1)+' MIDI',next.tracks.length),durationSec=patternDuration(p),clip={id:id(),src:'midi:'+id(),name:'MIDI pattern',midi:p,startTime:clamp(quantize(engine.time(),state.bpm,snap),0,3600-durationSec),sourceOffsetSec:0,durationSec};t.clips.push(clip);next.tracks.push(t);selectedTrack=t.id;selectedClip=clip.id;}
-   stopPreview();setState(next);dialog.close();message('MIDI pattern saved to arrangement');
+   stopPreview();if(setState(next)){dialog.close();message('MIDI pattern saved to arrangement');}
   }catch(e){dialogError(errorText(e));}
  },'button primary'));
  showDialog(title,controls,gridHost,status,labels);dialog.classList.add('midi-dialog');draw();
+}
+
+function dspTarget(target){
+ if(target==='master')return {name:'Master',effects:state.masterEffects,automation:state.masterAutomation,gainDb:state.masterGainDb,master:true};
+ const t=state.tracks.find(x=>x.id===target);return t?{...t,master:false}:null;
+}
+function selectedBus(){return state.tracks.some(t=>t.id===selectedTrack)?selectedTrack:'master';}
+function busSelector(target,onchange){
+ const wrap=el('label','fx-bus','Channel'),select=el('select');select.setAttribute('aria-label','Processing channel');
+ for(const [key,name] of [['master','Master output'],...state.tracks.map(t=>[t.id,t.name])]){const opt=el('option','',name);opt.value=key;select.append(opt);}select.value=target;select.onchange=()=>onchange(select.value,select);wrap.append(select);return wrap;
+}
+function applyBus(target,patch){
+ const next=structuredClone(state),t=target==='master'?next:next.tracks.find(t=>t.id===target);if(!t)throw Error('Channel unavailable');
+ for(const [key,value] of Object.entries(patch)){const k=target==='master'?'master'+key[0].toUpperCase()+key.slice(1):key;if(value===undefined)delete t[k];else t[k]=value;}
+ return setState(next);
+}
+const effectDefs=[
+ ['eq','Three-band parametric EQ','Tonal balance · low and high shelves, bell mid band',[
+  ['lowHz','Low shelf frequency (Hz)',40,400,5],['lowDb','Low shelf gain (dB)',-18,18,.5],['midHz','Mid frequency (Hz)',80,12000,10],['midDb','Mid gain (dB)',-18,18,.5],['midQ','Mid Q',.2,8,.1],['highHz','High shelf frequency (Hz)',2000,18000,100],['highDb','High shelf gain (dB)',-18,18,.5]]],
+ ['compressor','Compressor','Stereo-linked dynamics',[
+  ['thresholdDb','Threshold (dB)',-60,0,.5],['ratio','Ratio',1,20,.1],['attackMs','Attack (ms)',1,100,1],['releaseMs','Release (ms)',20,1000,5],['makeupDb','Makeup gain (dB)',-12,18,.5]]],
+ ['delay','Feedback delay','Stereo echoes',[
+  ['timeMs','Delay time (ms)',40,800,5],['feedback','Feedback',0,.65,.01],['mix','Delay wet mix',0,1,.01]]],
+ ['reverb','Room reverb','Damped stereo reflections',[
+  ['decaySec','Decay (seconds)',.2,2.5,.1],['mix','Reverb wet mix',0,1,.01]]],
+ ['limiter','Peak limiter','Stereo-linked sample peak ceiling',[
+  ['ceilingDb','Ceiling (dBFS)',-12,0,.1],['releaseMs','Limiter release (ms)',20,300,5]]]
+];
+function effectsDialog(target=selectedBus()){
+ if(recording||recordPending||busy)return;const bus=dspTarget(target);if(!bus)return;
+ let draft=validateEffects(bus.effects,bus.master),changed=false;
+ const grid=el('div','fx-grid'),actions=el('div','fx-actions'),top=el('div','fx-top');
+ top.append(busSelector(target,(value,select)=>{if(changed&&!confirm('Discard unapplied rack edits?')){select.value=target;return;}effectsDialog(value);}),btn('Automation',()=>{if(!changed||confirm('Discard unapplied rack edits?'))automationDialog(target);},'button'));
+ const status=el('p','dialog-note','Effects process the channel bus in order: EQ → compressor → delay → reverb → fader/balance → limiter. Existing clips remain untouched.');
+ function draw(){grid.replaceChildren();for(const [key,name,description,fields] of effectDefs){
+  const card=el('section','fx-card'),heading=el('div','fx-card-head'),title=el('div'),toggle=el('input');toggle.type='checkbox';toggle.checked=draft[key].enabled;toggle.setAttribute('aria-label','Enable '+name);const switchLabel=el('label','fx-switch','On');switchLabel.prepend(toggle);title.append(el('h3','',name),el('small','',description));heading.append(title,switchLabel);card.append(heading);
+  const controls=el('div','fx-controls');for(const [prop,label,min,max,step] of fields){
+   const wrap=el('label','fx-control',label),input=el('input');input.type='number';input.min=min;input.max=max;input.step=step;input.value=draft[key][prop];input.setAttribute('aria-label',label);input.disabled=!draft[key].enabled;input.onchange=()=>{draft[key][prop]=clamp(Number(input.value)||0,min,max);input.value=draft[key][prop];changed=true;};wrap.append(input);controls.append(wrap);
+  }toggle.onchange=()=>{draft[key].enabled=toggle.checked;changed=true;draw();};card.append(controls);grid.append(card);
+ }}
+ actions.append(btn('Reset rack',()=>{draft=defaultEffects(bus.master);changed=true;draw();},'button'),btn('Remove rack',()=>{if(applyBus(target,{effects:undefined})){dialog.close();message('Effect rack removed');}},'button'),btn('Apply effects',()=>{try{if(applyBus(target,{effects:validateEffects(draft,bus.master)})){dialog.close();message('Effects applied to '+bus.name);}}catch(e){dialogError(errorText(e));}},'button primary'));
+ showDialog(bus.master?'Mastering effects':'Channel effects',top,status,grid,actions);dialog.classList.add('fx-dialog');draw();
+}
+function automationDialog(target=selectedBus()){
+ if(recording||recordPending||busy)return;const bus=dspTarget(target);if(!bus)return;
+ let draft=validateAutomation(bus.automation),lane='gainDb',changed=false;
+ const top=el('div','fx-top'),selector=el('select');selector.setAttribute('aria-label','Automation lane');
+ for(const [key,v] of Object.entries(LANES)){const o=el('option','',v.label);o.value=key;selector.append(o);}const ll=el('label','fx-bus','Parameter');ll.append(selector);
+ top.append(busSelector(target,(value,select)=>{if(changed&&!confirm('Discard unapplied automation edits?')){select.value=target;return;}automationDialog(value);}),ll,btn('Effects',()=>{if(!changed||confirm('Discard unapplied automation edits?'))effectsDialog(target);},'button'));
+ const graph=el('canvas','automation-canvas');graph.setAttribute('aria-label','Automation value over time');graph.width=900;graph.height=200;
+ const edit=el('div','automation-edit'),time=el('input'),value=el('input');time.type=value.type='number';time.min=0;time.max=3600;time.step=.001;time.value=engine.time().toFixed(3);time.setAttribute('aria-label','Automation time (seconds)');value.setAttribute('aria-label','Automation value');
+ const timeLabel=el('label','fx-control','Time (seconds)'),valueLabel=el('label','fx-control','Value');timeLabel.append(time);valueLabel.append(value);
+ const rows=el('div','automation-points'),status=el('p','dialog-note'),actions=el('div','fx-actions');
+ function fallback(){return lane==='gainDb'?bus.gainDb:lane==='delayMix'?validateEffects(bus.effects,bus.master).delay.mix:validateEffects(bus.effects,bus.master).reverb.mix;}
+ function draw(){
+  const points=draft[lane]||[],range=LANES[lane];value.min=range.min;value.max=range.max;value.step=lane==='gainDb'?.5:.01;
+  const t=Math.max(0,Number(time.value)||0);value.value=clamp(automationValue(points,t,fallback()),range.min,range.max).toFixed(lane==='gainDb'?1:2);
+  rows.replaceChildren();for(const p of points){const row=el('div','automation-point');row.append(el('span','',p.time.toFixed(3)+' s'),el('span','',p.value.toFixed(lane==='gainDb'?1:2)+(lane==='gainDb'?' dB':'')),btn('Edit',()=>{time.value=p.time;value.value=p.value;time.focus();},'button compact'),btn('Delete',()=>{draft[lane]=points.filter(x=>x!==p);changed=true;draw();},'button compact danger-hover'));rows.append(row);}
+  if(!points.length)rows.append(el('p','dialog-note','No points · channel uses its static value'));
+  const c=graph.getContext('2d'),w=graph.width,h=graph.height,left=48,right=20,topY=15,bottom=28,span=Math.max(1,projectLength(state,engine.buffers),...points.map(p=>p.time));
+  const x=t=>left+(w-left-right)*t/span,y=v=>topY+(h-topY-bottom)*(1-(clamp(v,range.min,range.max)-range.min)/(range.max-range.min));
+  c.fillStyle='#101622';c.fillRect(0,0,w,h);c.strokeStyle='#293446';c.lineWidth=1;c.font='12px system-ui';c.fillStyle='#92a4bb';
+  for(let i=0;i<=4;i++){const v=range.min+(range.max-range.min)*i/4,yy=y(v);c.beginPath();c.moveTo(left,yy);c.lineTo(w-right,yy);c.stroke();c.fillText(v.toFixed(lane==='gainDb'?0:2),4,yy+4);const xx=x(span*i/4);c.beginPath();c.moveTo(xx,topY);c.lineTo(xx,h-bottom);c.stroke();c.fillText((span*i/4).toFixed(1)+'s',xx-12,h-7);}
+  c.beginPath();c.strokeStyle='#a28aff';c.lineWidth=2.5;c.moveTo(x(0),y(automationValue(points,0,fallback())));for(const p of points)c.lineTo(x(p.time),y(p.value));c.lineTo(x(span),y(automationValue(points,span,fallback())));c.stroke();
+  c.fillStyle='#5eead4';for(const p of points){c.beginPath();c.arc(x(p.time),y(p.value),4.5,0,2*Math.PI);c.fill();}
+  status.textContent=points.length+' points · linear interpolation, held before first and after last point. Volume points override the static fader. Applying wet-mix points enables that effect if off.';
+ }
+ selector.onchange=()=>{lane=selector.value;draw();};
+ edit.append(timeLabel,valueLabel,btn('Use playhead',()=>{time.value=engine.time().toFixed(3);draw();},'button'),btn('Add / update point',()=>{try{draft=setAutomationPoint(draft,lane,Number(time.value),Number(value.value));changed=true;draw();}catch(e){dialogError(errorText(e));}},'button primary'));
+ graph.onclick=e=>{const rect=graph.getBoundingClientRect(),px=(e.clientX-rect.left)*graph.width/rect.width,py=(e.clientY-rect.top)*graph.height/rect.height,span=Math.max(1,projectLength(state,engine.buffers),...(draft[lane]||[]).map(p=>p.time)),range=LANES[lane];time.value=(clamp((px-48)/(graph.width-68),0,1)*span).toFixed(3);value.value=(range.max-clamp((py-15)/(graph.height-43),0,1)*(range.max-range.min)).toFixed(lane==='gainDb'?1:2);};
+ actions.append(btn('Clear lane',()=>{draft[lane]=[];changed=true;draw();},'button'),btn('Apply automation',()=>{try{
+  const next=Object.fromEntries(Object.entries(validateAutomation(draft)).filter(([,points])=>points.length));const patch={automation:Object.keys(next).length?next:undefined};
+  if(next.delayMix?.length||next.reverbMix?.length){const fx=validateEffects(bus.effects,bus.master);if(next.delayMix?.length)fx.delay.enabled=true;if(next.reverbMix?.length)fx.reverb.enabled=true;patch.effects=fx;}
+  if(applyBus(target,patch)){dialog.close();message('Automation applied to '+bus.name);}
+ }catch(e){dialogError(errorText(e));}},'button primary'));
+ showDialog('Automation lanes',top,graph,edit,rows,status,actions);dialog.classList.add('fx-dialog');draw();
 }
 
 function accountDialog(){
@@ -350,7 +434,7 @@ async function record(){
 $('play').onclick=()=>{if(recording||recordPending)return;if(engine.playing){engine.pause();message('Paused');updateTransport();}else start().catch(report);};$('stop').onclick=()=>{if(recording){recording.recorder.stop();return;}if(recordPending)return;engine.stop();message('Stopped');updateTransport();};$('back').onclick=()=>seek(0);$('loop').onclick=()=>{loop=!loop;$('loop').setAttribute('aria-pressed',String(loop));message(loop?'Loop session enabled':'Loop disabled');};$('record').onclick=()=>record().catch(report);
 $('bpm').onchange=()=>setState({...state,bpm:Math.round(clamp(Number($('bpm').value)||120,40,240))});$('session-name').onchange=()=>setState({...state,name:$('session-name').value.trim().slice(0,100)||'Untitled session'});
 $('save').onclick=()=>saveProject();$('account').onclick=accountDialog;$('export').onclick=exportDialog;$('nav-projects').onclick=$('projects-main').onclick=openProjectsDialog;$('new-project').onclick=openProjectsDialog;$('nav-arrange').onclick=()=>{timeline.parentElement.focus();message('Arrangement');};$('nav-ai').onclick=aiDialog;$('nav-share').onclick=shareDialog;
-$('dialog-close').onclick=()=>dialog.close();dialog.addEventListener('close',stopPreview);$('add-midi').onclick=()=>midiDialog(true);$('nav-midi').onclick=()=>midiDialog();$('nav-setup').onclick=audioSetup;$('add-track').onclick=addTrack;$('snap').onclick=()=>{snap=!snap;$('snap').classList.toggle('active',snap);$('snap').setAttribute('aria-pressed',String(snap));};$('zoom-out').onclick=()=>{zoom=clamp(zoom/1.25,.25,4);render();};$('zoom-in').onclick=()=>{zoom=clamp(zoom*1.25,.25,4);render();};
+$('dialog-close').onclick=()=>dialog.close();dialog.addEventListener('close',stopPreview);$('add-midi').onclick=()=>midiDialog(true);$('nav-midi').onclick=()=>midiDialog();$('nav-setup').onclick=audioSetup;$('nav-effects').onclick=()=>effectsDialog();$('mixer-effects').onclick=()=>effectsDialog();$('mixer-automation').onclick=()=>automationDialog();$('add-track').onclick=addTrack;$('snap').onclick=()=>{snap=!snap;$('snap').classList.toggle('active',snap);$('snap').setAttribute('aria-pressed',String(snap));};$('zoom-out').onclick=()=>{zoom=clamp(zoom/1.25,.25,4);render();};$('zoom-in').onclick=()=>{zoom=clamp(zoom*1.25,.25,4);render();};
 $('split').onclick=()=>{try{const c=locate(state,selectedClip);if(c)setState(splitClip(state,c.clip.id,engine.time(),engine.buffers.get(c.clip.src)));}catch(e){report(e);}};$('duplicate').onclick=()=>{try{const c=locate(state,selectedClip);if(c)setState(duplicateClip(state,c.clip.id,engine.buffers.get(c.clip.src)));}catch(e){report(e);}};$('delete-clip').onclick=()=>{const n=structuredClone(state),f=locate(n,selectedClip);if(f){f.track.clips=f.track.clips.filter(c=>c.id!==selectedClip);selectedClip=null;setState(n);}};
 $('undo').onclick=()=>{const next=history.undo(state);if(next)setState(next,{historyRecord:false});};$('redo').onclick=()=>{const next=history.redo(state);if(next)setState(next,{historyRecord:false});};
 $('toggle-mixer').onclick=()=>{const panel=document.querySelector('.mixer-panel');const collapsed=panel.classList.toggle('collapsed');$('toggle-mixer').textContent=collapsed?'Expand':'Collapse';$('toggle-mixer').setAttribute('aria-expanded',String(!collapsed));};
