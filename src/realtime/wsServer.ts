@@ -23,7 +23,11 @@ export interface GatewayDeps extends AuthorizeDeps {
   logger: { info: (o: LogObj, m?: string) => void; warn: (o: LogObj, m?: string) => void; error: (o: LogObj, m?: string) => void };
   /** Load the persisted Y.Doc update for a project (or null if none yet). */
   loadDocUpdate: (projectId: string) => Promise<Uint8Array | null>;
-  /** Persist the full Y.Doc update for a project (debounced by caller). */
+  /**
+   * Persist a Y.Doc update for a project. Implementations MUST MERGE it into the
+   * stored state (see realtime/docStore.ts), never overwrite: several instances
+   * may save the same project concurrently.
+   */
   saveDocUpdate: (projectId: string, update: Uint8Array) => Promise<void>;
 }
 
@@ -64,6 +68,17 @@ export function initCollaborationGateway(io: Server, deps: GatewayDeps): void {
     );
   }
 
+  // Cross-instance sync of the in-memory docs. The Redis adapter already relays
+  // `crdt_update` to sockets on other instances, but not to this instance's
+  // server-side Y.Doc; without this, instance B's doc goes stale and its next
+  // save would (before the merge fix) erase A's edits.
+  io.on("crdt_peer_update", (projectId: string, update: Uint8Array) => {
+    const d = docs.get(projectId);
+    if (!d) return; // nobody on this instance is editing it; it loads from the DB when needed
+    try { Y.applyUpdate(d, new Uint8Array(update)); }
+    catch (error) { deps.logger.error({ error, projectId }, "Bad peer CRDT update ignored"); }
+  });
+
   // --- Authentication middleware: runs before any event handler. ---
   io.use(async (socket: Socket, next) => {
     const result = await authorizeSocket(
@@ -92,7 +107,8 @@ export function initCollaborationGateway(io: Server, deps: GatewayDeps): void {
     socket.on("crdt_update", (update: Uint8Array) => {
       try {
         Y.applyUpdate(doc, update); // apply to authoritative doc
-        socket.to(projectId).emit("crdt_update", update); // fan out to peers
+        socket.to(projectId).emit("crdt_update", update); // fan out to peers (all instances)
+        io.serverSideEmit("crdt_peer_update", projectId, update); // keep other instances' docs current
         scheduleSave(projectId, doc);
       } catch (error) {
         deps.logger.error({ error, projectId }, "Bad CRDT update rejected");

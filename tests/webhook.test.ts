@@ -11,7 +11,7 @@ function makeDeps(overrides: Partial<WebhookDeps> = {}) {
     setEntitlement: async (uid, plan) => void entitlements.set(uid, plan),
     resolveUid: async ({ customerId, clientReferenceId }) =>
       clientReferenceId ?? (customerId === "cus_1" ? "user-1" : null),
-    planForPrice: (price) => (price === "price_pro" ? "PRO" : "FREE"),
+    planForPrice: (price) => (price === "price_pro" ? "PRO" : null),
     logger: { info: () => {}, warn: () => {} },
     ...overrides,
   };
@@ -61,4 +61,69 @@ test("unknown event types are acknowledged, not crashed", async () => {
   const r = await handleStripeEvent({ id: "evt_x", type: "invoice.paid", data: { object: {} } }, deps);
   assert.equal(r.handled, true);
   assert.equal(r.action, "ignored");
+});
+
+test("an unmapped price never downgrades a paying customer", async () => {
+  const unmapped = {
+    id: "evt_unmapped", type: "customer.subscription.updated",
+    data: { object: { id: "sub_9", customer: "cus_1", status: "active", items: { data: [{ price: { id: "price_1Unknown" } }] } } },
+  };
+  const entitlements: string[] = [];
+  const processed: string[] = [];
+  await assert.rejects(handleStripeEvent(unmapped as any, {
+    alreadyProcessed: async () => false,
+    markProcessed: async (id) => { processed.push(id); },
+    setEntitlement: async (_uid, plan) => { entitlements.push(plan); },
+    resolveUid: async () => "uid_1",
+    planForPrice: () => null,
+    logger: { info: () => {}, warn: () => {} },
+  }));
+  assert.deepEqual(entitlements, []);
+  assert.deepEqual(processed, []);
+});
+
+// ── L100.1: customer linkage ────────────────────────────────────────────────
+test("checkout.session.completed links the Stripe customer to the uid", async () => {
+  const links: Array<[string, string, string | undefined]> = [];
+  const { deps } = makeDeps({ linkCustomer: async (u, c, s) => void links.push([u, c, s]) });
+  const r = await handleStripeEvent(
+    { id: "evt_co", type: "checkout.session.completed",
+      data: { object: { customer: "cus_77", subscription: "sub_77", client_reference_id: "user-77" } } },
+    deps,
+  );
+  assert.equal(r.action, "checkout_linked");
+  assert.deepEqual(links, [["user-77", "cus_77", "sub_77"]]);
+});
+
+test("subscription event resolves the uid from subscription metadata (arrives before checkout)", async () => {
+  const seen: Array<[string, string, any]> = [];
+  const { deps } = makeDeps({
+    resolveUid: async () => null, // customer not linked yet
+    setEntitlement: async (u, p, o) => void seen.push([u, p, o]),
+  });
+  const ev = subEvent("active");
+  (ev.data.object as any).customer = "cus_new";
+  (ev.data.object as any).metadata = { uid: "user-meta", app: "sonicwave" };
+  await handleStripeEvent(ev, deps);
+  assert.equal(seen[0]![0], "user-meta");
+  assert.equal(seen[0]![1], "PRO");
+  assert.equal(seen[0]![2].customerId, "cus_new"); // customer persisted with the entitlement
+});
+
+test("another V12 app's subscription (no metadata, unknown customer) is ignored, not retried forever", async () => {
+  const { deps, processed } = makeDeps({ resolveUid: async () => null });
+  const ev = subEvent("active");
+  (ev.data.object as any).customer = "cus_other_app";
+  const r = await handleStripeEvent(ev, deps);
+  assert.equal(r.action, "not_ours");
+  assert.ok(processed.has("evt_1"));
+});
+
+test("OUR subscription whose customer cannot be resolved yet throws so Stripe retries", async () => {
+  const { deps, processed } = makeDeps({ resolveUid: async () => null });
+  const ev = subEvent("active");
+  (ev.data.object as any).customer = "cus_early";
+  (ev.data.object as any).metadata = { app: "sonicwave" }; // no uid, not linked
+  await assert.rejects(handleStripeEvent(ev, deps), /unresolved_customer/);
+  assert.equal(processed.size, 0); // not marked processed -> retry is possible
 });

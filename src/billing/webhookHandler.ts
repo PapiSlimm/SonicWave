@@ -32,16 +32,18 @@ export interface WebhookDeps {
   /** Atomically record the event id as processed. Should be unique-constrained. */
   markProcessed: (eventId: string, type: string) => Promise<void>;
   /** Persist the user's entitlement. */
-  setEntitlement: (uid: string, plan: Plan, opts: { subscriptionId?: string; currentPeriodEnd?: number }) => Promise<void>;
+  setEntitlement: (uid: string, plan: Plan, opts: { subscriptionId?: string; currentPeriodEnd?: number; customerId?: string }) => Promise<void>;
+  /** Persist the Stripe customer <-> uid link (so later subscription events resolve). */
+  linkCustomer?: (uid: string, customerId: string, subscriptionId?: string) => Promise<void>;
   /** Map a Stripe customer id -> our uid (stored when the checkout session was created). */
   resolveUid: (args: { customerId?: string; clientReferenceId?: string | null }) => Promise<string | null>;
   /**
-   * Map a Stripe price id -> our plan.
-   * Optional nickname is used as a fallback hint (e.g. from price.nickname on the Stripe object).
-   * Always returns a Plan — unknown prices default to "STARTER" with a warning rather than
-   * throwing, to prevent accidental FREE downgrades on misconfigured prices.
+   * Map a Stripe price id -> our plan, or null if the price is not one of ours.
+   * A null for an ACTIVE subscription of one of our customers makes the handler
+   * throw (HTTP 500 -> Stripe retries) instead of guessing a plan or dropping the
+   * payer to FREE.
    */
-  planForPrice: (priceId: string, nickname?: string) => Plan;
+  planForPrice: (priceId: string, nickname?: string) => Plan | null;
   logger: { info: (o: LogObj, m?: string) => void; warn: (o: LogObj, m?: string) => void };
 }
 
@@ -64,22 +66,10 @@ export interface HandleResult {
  * server.ts wires this as:
  *   planForPrice: (priceId, nickname) => defaultPlanForPrice(priceId, nickname)
  */
-export function defaultPlanForPrice(priceId: string, nickname?: string): Plan {
-  // 1. Authoritative env-var lookup
-  const fromEnv = planForPriceId(priceId);
-  if (fromEnv !== null) return fromEnv;
-
-  // 2. Nickname heuristic (case-insensitive)
-  if (nickname) {
-    const upper = nickname.toUpperCase();
-    const knownPlans: Plan[] = ["ENTERPRISE", "LABEL", "PRO", "CREATOR", "STARTER"];
-    for (const p of knownPlans) {
-      if (upper.includes(p)) return p;
-    }
-  }
-
-  // 3. Safe default — never drop a paying customer to FREE
-  return "STARTER";
+export function defaultPlanForPrice(priceId: string, _nickname?: string): Plan | null {
+  // Exact env-var lookup only. No nickname guessing and no "STARTER" fallback:
+  // an unknown price must never silently grant (or revoke) access.
+  return planForPriceId(priceId);
 }
 
 export async function handleStripeEvent(event: StripeEventLike, deps: WebhookDeps): Promise<HandleResult> {
@@ -94,9 +84,11 @@ export async function handleStripeEvent(event: StripeEventLike, deps: WebhookDep
     case "checkout.session.completed": {
       const s = event.data.object;
       const uid = await deps.resolveUid({ customerId: s.customer, clientReferenceId: s.client_reference_id });
-      if (uid) {
-        // Full entitlement is granted on subscription events; here we at least
-        // link the customer. Plan is confirmed by subscription.created/updated.
+      if (uid && s.customer && deps.linkCustomer) {
+        // Persist customer <-> uid NOW. Without this, every later subscription
+        // event (which carries only the customer id) cannot be matched to a user
+        // and the paying customer never receives their entitlement.
+        await deps.linkCustomer(uid, String(s.customer), s.subscription ? String(s.subscription) : undefined);
         action = "checkout_linked";
       }
       break;
@@ -104,15 +96,31 @@ export async function handleStripeEvent(event: StripeEventLike, deps: WebhookDep
     case "customer.subscription.created":
     case "customer.subscription.updated": {
       const sub = event.data.object;
-      const uid = await deps.resolveUid({ customerId: sub.customer });
+      // The uid travels on the subscription itself (set at checkout creation),
+      // so this works even if it arrives before checkout.session.completed.
+      const uid = (typeof sub.metadata?.uid === "string" && sub.metadata.uid)
+        || await deps.resolveUid({ customerId: sub.customer });
       const priceId: string | undefined = sub.items?.data?.[0]?.price?.id;
       const nickname: string | undefined = sub.items?.data?.[0]?.price?.nickname;
-      if (uid && priceId) {
+      if (!uid) {
+        // One Stripe account serves several V12 apps. Ignore other apps' customers;
+        // for ours, fail so Stripe retries once the checkout link exists.
+        if (sub.metadata?.app === "sonicwave") throw new Error(`unresolved_customer:${sub.customer}`);
+        action = "not_ours";
+        break;
+      }
+      if (priceId) {
         const active = sub.status === "active" || sub.status === "trialing";
-        const plan: Plan = active ? deps.planForPrice(priceId, nickname) : "FREE";
+        let plan: Plan = "FREE";
+        if (active) {
+          const mapped = deps.planForPrice(priceId, nickname);
+          if (!mapped) throw new Error(`unmapped_price:${priceId}`); // never guess, never downgrade
+          plan = mapped;
+        }
         await deps.setEntitlement(uid, plan, {
           subscriptionId: sub.id,
           currentPeriodEnd: sub.current_period_end,
+          customerId: sub.customer ? String(sub.customer) : undefined,
         });
         action = `entitlement:${plan}`;
       }
@@ -120,9 +128,13 @@ export async function handleStripeEvent(event: StripeEventLike, deps: WebhookDep
     }
     case "customer.subscription.deleted": {
       const sub = event.data.object;
-      const uid = await deps.resolveUid({ customerId: sub.customer });
+      const uid = (typeof sub.metadata?.uid === "string" && sub.metadata.uid)
+        || await deps.resolveUid({ customerId: sub.customer });
       if (uid) {
-        await deps.setEntitlement(uid, "FREE", { subscriptionId: sub.id });
+        await deps.setEntitlement(uid, "FREE", {
+          subscriptionId: sub.id,
+          customerId: sub.customer ? String(sub.customer) : undefined,
+        });
         action = "entitlement:FREE";
       }
       break;

@@ -15,7 +15,8 @@
  *   Returns { trackId, audioUrl, title, addedToProject }.
  *
  * GET /api/ai/audio/:id
- *   Streams the generated audio (public-read by id; ids are unguessable).
+ *   Streams the generated audio. AUTHENTICATED: only the track's creator, or the
+ *   owner / an accepted collaborator of the project it belongs to (L100.1).
  *
  * Gated on MINIMAX_API_KEY. Missing/PENDING key -> 503 with a clear message,
  * never a crash. Fail-closed on auth.
@@ -25,6 +26,7 @@
 import { Router, type Request, type Response } from "express";
 import { randomUUID } from "crypto";
 import { PLAN_LIMITS, type Plan } from "../billing/webhookHandler.js";
+import { reserveAiQuota, settleAiQuota, type WithTx } from "./quota.js";
 
 export interface MusicGenDeps {
   db: { query<T = any>(text: string, params?: any[]): Promise<{ rows: T[] }> };
@@ -34,6 +36,8 @@ export interface MusicGenDeps {
   logger: { info: (o: any, m?: string) => void; error: (o: any, m?: string) => void };
   /** Look up the caller's current plan from the entitlements table. */
   getUserPlan: (uid: string) => Promise<Plan>;
+  /** Run `fn` in one DB transaction (needed for the atomic quota reservation). */
+  withTx: WithTx;
 }
 
 const MAX_STYLE = 2000;
@@ -61,37 +65,11 @@ export function createMusicGen(deps: MusicGenDeps): Router {
     const apiKey = process.env.MINIMAX_API_KEY;
     if (!apiKey || apiKey === "PENDING") return res.status(503).json({ error: "not_configured", message: "AI track generation is not configured yet (MINIMAX_API_KEY missing)" });
 
-    // ── SW-015: Quota enforcement ─────────────────────────────────────────────
-    // Check BEFORE project access and BEFORE spending API credits.
-    const plan = await deps.getUserPlan(user.uid);
-    const limit = PLAN_LIMITS[plan].aiGenerationsPerMonth;
-    if (limit !== null) {
-      // Count generations this calendar month.
-      const { rows: [usageRow] } = await deps.db.query<{ cnt: string }>(
-        `SELECT COUNT(*)::text AS cnt
-           FROM ai_generation_usage
-          WHERE user_id = $1
-            AND status = 'success'
-            AND created_at >= date_trunc('month', now())`,
-        [user.uid]
-      );
-      const used = parseInt(usageRow?.cnt ?? "0", 10);
-      if (used >= limit) {
-        const planLabel = plan === "FREE"
-          ? "upgrade to a paid plan"
-          : `upgrade from ${plan} to access more generations`;
-        return res.status(403).json({
-          error: "quota_exceeded",
-          plan,
-          used,
-          limit,
-          message: `You've used all ${limit} AI generation${limit === 1 ? "" : "s"} available on your ${plan} plan this month. Please ${planLabel}.`,
-        });
-      }
+    if (projectId !== undefined && projectId !== null && typeof projectId !== "string") {
+      return res.status(400).json({ error: "invalid_project_id" });
     }
-    // ─────────────────────────────────────────────────────────────────────────
 
-    // Project access check BEFORE burning API credits.
+    // Project access check BEFORE reserving quota or burning API credits.
     if (projectId) {
       const owner = await deps.getProjectOwner(projectId);
       if (!owner) return res.status(404).json({ error: "project_not_found" });
@@ -99,6 +77,35 @@ export function createMusicGen(deps: MusicGenDeps): Router {
         return res.status(403).json({ error: "not_project_member" });
       }
     }
+
+    // ── SW-015 / L100.1: ATOMIC quota reservation ────────────────────────────
+    // A per-user advisory lock serialises concurrent requests; the reservation
+    // row counts immediately, so N parallel calls cannot exceed the plan limit.
+    const plan = await deps.getUserPlan(user.uid);
+    const limit = PLAN_LIMITS[plan].aiGenerationsPerMonth;
+    const usageId = randomUUID();
+    const reservation = await reserveAiQuota(deps.withTx, {
+      id: usageId, uid: user.uid, projectId: projectId || null, limit,
+    });
+    if (!reservation.ok) {
+      const planLabel = plan === "FREE"
+        ? "upgrade to a paid plan"
+        : `upgrade from ${plan} to access more generations`;
+      return res.status(403).json({
+        error: "quota_exceeded",
+        plan,
+        used: reservation.used,
+        limit,
+        message: `You've used all ${limit} AI generation${limit === 1 ? "" : "s"} available on your ${plan} plan this month. Please ${planLabel}.`,
+      });
+    }
+    // Every exit below must settle the reservation; a failed attempt must not burn quota.
+    const fail = async (status: number, body: Record<string, unknown>) => {
+      await settleAiQuota(deps.db.query.bind(deps.db), usageId, "failed")
+        .catch((e: any) => deps.logger.error({ err: e?.message }, "quota settle(failed) error"));
+      return res.status(status).json(body);
+    };
+    // ─────────────────────────────────────────────────────────────────────────
 
     const body: Record<string, unknown> = {
       model: "music-3.0",
@@ -121,11 +128,11 @@ export function createMusicGen(deps: MusicGenDeps): Router {
       mm = await resp.json();
     } catch (e: any) {
       deps.logger.error({ err: e?.message }, "minimax call failed");
-      return res.status(502).json({ error: "generation_failed", message: e?.message || "network error" });
+      return fail(502, { error: "generation_failed", message: e?.message || "network error" });
     } finally { clearTimeout(t); }
 
     if (mm?.base_resp?.status_code !== 0 || !mm?.data?.audio) {
-      return res.status(502).json({ error: "generation_refused", message: mm?.base_resp?.status_msg || "no audio returned" });
+      return fail(502, { error: "generation_refused", message: mm?.base_resp?.status_msg || "no audio returned" });
     }
 
     const bytes = Buffer.from(mm.data.audio, "hex");
@@ -133,33 +140,38 @@ export function createMusicGen(deps: MusicGenDeps): Router {
     const title = (String(instrumental ? style : (String(lyrics || "").split("\n").find(l => l.trim() && !l.trim().startsWith("[")) || style)).slice(0, 80).trim()) || "AI Track";
     const durationMs = mm?.extra_info?.music_duration ?? null;
 
-    await deps.db.query(
-      `INSERT INTO generated_tracks (id, project_id, user_id, title, style_prompt, instrumental, mime, bytes, duration_ms)
-       VALUES ($1, $2, $3, $4, $5, $6, 'audio/mpeg', $7, $8)`,
-      [id, projectId || null, user.uid, title, String(style).slice(0, MAX_STYLE), !!instrumental, bytes, durationMs]
-    );
+    try {
+      await deps.db.query(
+        `INSERT INTO generated_tracks (id, project_id, user_id, title, style_prompt, instrumental, mime, bytes, duration_ms)
+         VALUES ($1, $2, $3, $4, $5, $6, 'audio/mpeg', $7, $8)`,
+        [id, projectId || null, user.uid, title, String(style).slice(0, MAX_STYLE), !!instrumental, bytes, durationMs]
+      );
+    } catch (e: any) {
+      deps.logger.error({ err: e?.message }, "generated_tracks insert failed");
+      return fail(500, { error: "internal_error" });
+    }
 
-    // SW-015: record successful generation for quota counting.
-    await deps.db.query(
-      `INSERT INTO ai_generation_usage (id, user_id, track_id, project_id, status)
-       VALUES ($1, $2, $3, $4, 'success')`,
-      [randomUUID(), user.uid, id, projectId || null]
-    ).catch((e: any) => {
-      // Non-fatal: generation succeeded; quota table update failure must not roll it back.
-      deps.logger.error({ err: e?.message }, "ai_generation_usage insert failed (non-fatal)");
-    });
+    // SW-015: the audio exists and is stored -> the reservation becomes a real use.
+    await settleAiQuota(deps.db.query.bind(deps.db), usageId, "success", id)
+      .catch((e: any) => deps.logger.error({ err: e?.message }, "quota settle(success) error"));
 
     const audioUrl = `/api/ai/audio/${id}`;
     let addedToProject = false;
 
     if (projectId) {
       try {
-        // Append the clip to the DAW timeline and bump the optimistic version.
-        const { rows } = await deps.db.query<{ state: any; version: number }>(
-          "SELECT state, version FROM project_states WHERE project_id = $1", [projectId]
-        );
-        const cur = rows[0];
-        if (cur) {
+        // Append the clip to the DAW timeline. Optimistic concurrency: the UPDATE
+        // only succeeds if nobody else bumped the version in between; on conflict
+        // we re-read and retry, so a concurrent edit is never overwritten.
+        // Clip schema = what the render pipeline reads (startTime in SECONDS, src
+        // = /api/ai/audio/<id>, track gainDb). `startMs` / `volume` are kept for
+        // existing UI code and are understood by audio/projectMix.ts.
+        for (let attempt = 0; attempt < 5 && !addedToProject; attempt++) {
+          const { rows } = await deps.db.query<{ state: any; version: number }>(
+            "SELECT state, version FROM project_states WHERE project_id = $1", [projectId]
+          );
+          const cur = rows[0];
+          if (!cur) break;
           const state = cur.state || { tracks: [] };
           if (!Array.isArray(state.tracks)) state.tracks = [];
           state.tracks.push({
@@ -170,14 +182,16 @@ export function createMusicGen(deps: MusicGenDeps): Router {
             src: audioUrl,
             durationMs,
             volume: 1,
+            gainDb: 0,
             muted: false,
-            clips: [{ id: `clip_${id}`, src: audioUrl, startMs: 0, offsetMs: 0, durationMs }],
+            clips: [{ id: `clip_${id}`, src: audioUrl, startTime: 0, startMs: 0, offsetMs: 0, durationMs }],
           });
-          await deps.db.query(
-            "UPDATE project_states SET state = $1, version = version + 1, updated_at = now() WHERE project_id = $2",
-            [JSON.stringify(state), projectId]
+          const upd = await deps.db.query(
+            `UPDATE project_states SET state = $1::jsonb, version = version + 1, updated_at = now()
+              WHERE project_id = $2 AND version = $3 RETURNING version`,
+            [JSON.stringify(state), projectId, cur.version]
           );
-          addedToProject = true;
+          addedToProject = upd.rows.length > 0;
         }
       } catch (e: any) {
         deps.logger.error({ err: e?.message }, "timeline append failed (track still saved)");
@@ -189,13 +203,22 @@ export function createMusicGen(deps: MusicGenDeps): Router {
   });
 
   r.get("/api/ai/audio/:id", async (req: Request, res: Response) => {
-    const { rows } = await deps.db.query<{ mime: string; bytes: Buffer }>(
-      "SELECT mime, bytes FROM generated_tracks WHERE id = $1", [req.params.id]
+    const user = await requireUser(req, res);
+    if (!user) return;
+    const { rows } = await deps.db.query<{ mime: string; bytes: Buffer; user_id: string; project_id: string | null }>(
+      "SELECT mime, bytes, user_id, project_id FROM generated_tracks WHERE id = $1", [req.params.id]
     );
     const row = rows[0];
+    // 404 (not 403) for non-members so track ids cannot be probed.
     if (!row) return res.status(404).json({ error: "not_found" });
+    let allowed = row.user_id === user.uid;
+    if (!allowed && row.project_id) {
+      const owner = await deps.getProjectOwner(row.project_id);
+      allowed = owner === user.uid || (await deps.isCollaborator(row.project_id, user.uid));
+    }
+    if (!allowed) return res.status(404).json({ error: "not_found" });
     res.setHeader("Content-Type", row.mime);
-    res.setHeader("Cache-Control", "private, max-age=86400");
+    res.setHeader("Cache-Control", "private, max-age=3600");
     res.setHeader("Accept-Ranges", "bytes");
     return res.end(row.bytes);
   });

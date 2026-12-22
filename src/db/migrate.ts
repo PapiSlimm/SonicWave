@@ -6,6 +6,7 @@
  */
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import type { Db } from "./pg.ts";
 import { logger } from "../lib/logger.ts";
 
@@ -38,7 +39,9 @@ export async function runMigrations(db: Db, dir = "migrations"): Promise<void> {
 // ─── Standalone entry-point ───────────────────────────────────────────────────
 // Run with: tsx src/db/migrate.ts
 // Or via:   npm run migrate
-if (typeof import.meta.url !== "undefined" && import.meta.url === new URL(import.meta.url).href) {
+// (The old guard compared import.meta.url with itself, so merely IMPORTING this
+// module under tsx/ESM ran the CLI and exited. Compare with the entry script.)
+if (typeof import.meta.url !== "undefined" && process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const url = process.env.DATABASE_URL;
   if (!url) {
     console.error("DATABASE_URL environment variable is not set");

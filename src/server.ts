@@ -15,7 +15,7 @@ import Stripe from "stripe";
 import { Queue } from "bullmq";
 import { logger } from "./lib/logger.ts";
 import { loadConfig } from "./config/index.ts";
-import { createDb, applyStatePatch, makeWebhookStore, makeProjectAuthz } from "./db/pg.ts";
+import { createDb, makeWebhookStore, makeProjectAuthz, withTransaction } from "./db/pg.ts";
 import { runMigrations } from "./db/migrate.ts";
 import { checkReady, checkLive } from "./http/health.ts";
 import { createRoutes } from "./http/routes.ts";
@@ -27,6 +27,12 @@ import { createFeedIntake } from "./ecosystem/v12-feed-intake.ts";
 import { createMusicGen } from "./ai/musicGen.ts";
 import { makeJwtVerify } from "./middleware/auth.ts";
 import { createAuthRoutes } from "./auth/authRoutes.ts";
+import { rateLimit, redisRateStore } from "./security/rateLimit.ts";
+import { mergeAndSaveDoc } from "./realtime/docStore.ts";
+import { buildProjectMix, referencedAiTrackIds, type MixPolicy } from "./audio/projectMix.ts";
+import { promises as fsp } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 
 const config = loadConfig(process.env); // THROWS if misconfigured — intended.
 
@@ -47,6 +53,13 @@ async function main() {
 
   const app        = express();
   const httpServer = createServer(app);
+
+  // Behind Render's proxy: without this req.ip is the proxy for everyone and
+  // every rate limit would be shared by all users.
+  app.set("trust proxy", 1);
+  const rlStore = redisRateStore(redis as any);
+  const limit = (name: string, windowSec: number, max: number, key?: (r: any) => string, perIp = true) =>
+    rateLimit(rlStore, { name, windowSec, max, key, perIp }, logger);
 
   // ── Waitlist is public: open CORS for this one path, ahead of the allow-list ─
   app.use("/api/v1/waitlist", (req, res, next) => {
@@ -71,7 +84,9 @@ async function main() {
   });
 
   // ── Stripe webhook — RAW BODY before express.json ──────────────────────────
-  app.post("/api/webhooks/stripe", express.raw({ type: "application/json" }), async (req, res) => {
+  // Canonical path + the legacy one (routes.ts used to serve it behind express.json,
+  // where the raw body was already gone and every signature check failed).
+  app.post(["/api/webhooks/stripe", "/api/billing/webhook"], express.raw({ type: "application/json" }), async (req, res) => {
     if (!stripe || !config.stripeWebhookSecret) return res.status(503).json({ error: "not_configured" });
     let event;
     try {
@@ -87,7 +102,7 @@ async function main() {
       const store = makeWebhookStore(db);
       await handleStripeEvent(event as any, {
         ...store,
-        // SW-014/SW-015: use the canonical price-ID → plan map (no more hardcoded fragments).
+        // Exact price-ID -> plan map. Unknown price => null => handler throws => Stripe retries.
         planForPrice: (priceId, nickname) => defaultPlanForPrice(priceId, nickname),
         logger,
       });
@@ -102,6 +117,18 @@ async function main() {
   app.use("/api/ecosystem/feed", createFeedIntake({ serviceId: "sonicwave" }));
 
   app.use(express.json({ limit: "2mb" }));
+
+  // ── Rate limits (Redis-backed, shared across instances) ─────────────────────
+  const acct = (r: any) => String(r.body?.email ?? "").trim().toLowerCase().slice(0, 254);
+  app.use("/api/auth/login",    limit("login-ip",    60,   20));
+  app.use("/api/auth/login",    limit("login-acct",  900,  8, acct, false));   // per-account brute-force guard
+  app.use("/api/auth/register", limit("register-ip", 3600, 10));
+  app.use("/api/auth",          limit("auth-all",    60,   60));
+  app.use("/api/ai",            limit("ai",          60,   10));
+  app.use("/api/upload",        limit("upload",      60,   30));
+  app.use("/api/jobs",          limit("jobs",        60,   30));
+  app.use("/api/billing/create-checkout", limit("checkout", 60, 10));
+  app.use("/api/v1/waitlist",   limit("waitlist",    60,   10));
 
   // ── Launch-page waitlist (public, idempotent per email) ─────────────────────
   app.post("/api/v1/waitlist", async (req, res) => {
@@ -165,6 +192,7 @@ async function main() {
     getProjectOwner: authz.getProjectOwner,
     isCollaborator:  authz.isCollaborator,
     logger,
+    withTx: (fn) => withTransaction(db, (tx) => fn(tx.query.bind(tx))),
     // SW-015: resolve the user's current plan from the entitlements table.
     getUserPlan: async (uid) => {
       const { rows: [ent] } = await db.query<{ plan: string }>(
@@ -194,25 +222,56 @@ async function main() {
       );
       return rows[0]?.ydoc ? new Uint8Array(rows[0].ydoc) : null;
     },
-    saveDocUpdate: async (pid, update) => {
-      await db.query(
-        "UPDATE project_states SET ydoc = $1, updated_at = now() WHERE project_id = $2",
-        [Buffer.from(update), pid],
-      );
-    },
+    // MERGE under a row lock (never overwrite) — safe with several instances.
+    saveDocUpdate: (pid, update) => mergeAndSaveDoc(db, pid, update),
   });
 
   // ── Audio render worker ─────────────────────────────────────────────────────
+  // Storage port for the worker: uploads come from S3; AI tracks live in Postgres.
+  const storagePort = {
+    upload: (localPath: string, key: string) => storage.upload(localPath, key),
+    fetchToLocal: async (src: string): Promise<string> => {
+      if (!src.startsWith("ai:")) return storage.fetchToLocal(src);
+      const id = src.slice(3);
+      const { rows } = await db.query<{ bytes: Buffer }>("SELECT bytes FROM generated_tracks WHERE id = $1", [id]);
+      if (!rows[0]) throw new Error(`ai track not found: ${id}`);
+      const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "sw-ai-"));
+      const file = path.join(dir, `${id}.mp3`);
+      await fsp.writeFile(file, rows[0].bytes);
+      return file;
+    },
+  };
+
   createRenderWorker(
     (await import("bullmq")).Worker,
     redis,
     {
-      storage,
+      storage: storagePort,
+      // L100.1: the mix is built under an ownership policy — every clip must be a
+      // member's upload or an AI track of this project's members, else the render fails.
       loadProjectMix: async (pid) => {
         const { rows } = await db.query<{ state: any }>(
           "SELECT state FROM project_states WHERE project_id = $1", [pid],
         );
-        return rows[0]?.state ?? { tracks: [] };
+        const state = rows[0]?.state ?? { tracks: [] };
+        const owner = await authz.getProjectOwner(pid);
+        if (!owner) throw new Error("project_not_found");
+        const { rows: collabs } = await db.query<{ user_id: string }>(
+          "SELECT user_id FROM project_collaborators WHERE project_id = $1", [pid],
+        );
+        const memberIds = new Set<string>([owner, ...collabs.map((c) => c.user_id)]);
+        const refs = referencedAiTrackIds(state);
+        let allowedAiTrackIds = new Set<string>();
+        if (refs.length > 0) {
+          const { rows: ok } = await db.query<{ id: string }>(
+            `SELECT id FROM generated_tracks
+              WHERE id = ANY($1::text[]) AND (user_id = ANY($2::text[]) OR project_id = $3)`,
+            [refs, [...memberIds], pid],
+          );
+          allowedAiTrackIds = new Set(ok.map((r) => r.id.toLowerCase()));
+        }
+        const policy: MixPolicy = { memberIds, allowedAiTrackIds };
+        return buildProjectMix(state, policy);
       },
     },
   );

@@ -18,6 +18,15 @@ export interface AuthRoutesDeps {
 }
 
 const SALT_ROUNDS = 12;
+// A real bcrypt hash of a random string; only used to equalise login timing.
+const DUMMY_HASH = bcrypt.hashSync(`dummy-${Math.random()}-${Date.now()}`, SALT_ROUNDS);
+
+/** Lower-case, trimmed, length-capped, shape-checked; null if not a plausible email. */
+export function normalizeEmail(v: unknown): string | null {
+  if (typeof v !== "string") return null;
+  const e = v.trim().toLowerCase();
+  return e.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(e) ? e : null;
+}
 const TOKEN_TTL   = "7d";
 
 export function createAuthRoutes({ db, jwtSecret, logger }: AuthRoutesDeps): Router {
@@ -25,18 +34,23 @@ export function createAuthRoutes({ db, jwtSecret, logger }: AuthRoutesDeps): Rou
 
   // ── POST /register ──────────────────────────────────────────────────────────
   router.post("/register", async (req: Request, res: Response) => {
-    const { email, password, displayName } = req.body ?? {};
+    const { password, displayName } = req.body ?? {};
+    const email = normalizeEmail(req.body?.email);
     if (!email || !password) {
       return res.status(400).json({ error: "email_and_password_required" });
     }
     if (typeof password !== "string" || password.length < 8) {
       return res.status(400).json({ error: "password_too_short" });
     }
+    // bcrypt only reads the first 72 bytes; reject rather than silently truncate.
+    if (Buffer.byteLength(password, "utf8") > 72) {
+      return res.status(400).json({ error: "password_too_long" });
+    }
 
     try {
       const { rows: existing } = await db.query<{ id: string }>(
-        "SELECT id FROM users WHERE email = $1",
-        [email.toLowerCase()],
+        "SELECT id FROM users WHERE lower(email) = $1",
+        [email],
       );
       if (existing.length > 0) {
         return res.status(409).json({ error: "email_already_registered" });
@@ -47,7 +61,7 @@ export function createAuthRoutes({ db, jwtSecret, logger }: AuthRoutesDeps): Rou
         `INSERT INTO users (email, password_hash, display_name, created_at)
          VALUES ($1, $2, $3, now())
          RETURNING id, email, display_name`,
-        [email.toLowerCase(), passwordHash, displayName ?? null],
+        [email, passwordHash, typeof displayName === "string" ? displayName.slice(0, 80) : null],
       );
       const user = rows[0]!;
 
@@ -56,6 +70,8 @@ export function createAuthRoutes({ db, jwtSecret, logger }: AuthRoutesDeps): Rou
       logger.info({ uid: user.id }, "auth: new user registered");
       return res.status(201).json({ token, user: { id: user.id, email: user.email, displayName: user.display_name } });
     } catch (err: any) {
+      // Unique index users_email_lower_uidx: a concurrent duplicate registration.
+      if (err?.code === "23505") return res.status(409).json({ error: "email_already_registered" });
       logger.error({ err: err.message }, "auth: register error");
       return res.status(500).json({ error: "internal_error" });
     }
@@ -63,18 +79,21 @@ export function createAuthRoutes({ db, jwtSecret, logger }: AuthRoutesDeps): Rou
 
   // ── POST /login ─────────────────────────────────────────────────────────────
   router.post("/login", async (req: Request, res: Response) => {
-    const { email, password } = req.body ?? {};
-    if (!email || !password) {
+    const { password } = req.body ?? {};
+    const email = normalizeEmail(req.body?.email);
+    if (!email || typeof password !== "string" || !password) {
       return res.status(400).json({ error: "email_and_password_required" });
     }
 
     try {
       const { rows } = await db.query<{ id: string; email: string; password_hash: string; display_name: string | null }>(
-        "SELECT id, email, password_hash, display_name FROM users WHERE email = $1",
-        [email.toLowerCase()],
+        "SELECT id, email, password_hash, display_name FROM users WHERE lower(email) = $1",
+        [email],
       );
       const user = rows[0];
       if (!user) {
+        // Spend the same time as a real check so response time does not reveal which emails exist.
+        await bcrypt.compare(password, DUMMY_HASH);
         return res.status(401).json({ error: "invalid_credentials" });
       }
 

@@ -1,0 +1,137 @@
+/**
+ * Project state -> render mix, with MEDIA OWNERSHIP ENFORCED (L100.1, P0).
+ *
+ * Before this module, the render worker fetched whatever `clip.src` the project
+ * JSON contained. Project state is user-controlled, so a user could point a clip
+ * at another user's private upload (or any object in the bucket) and receive it
+ * mixed into their own export.
+ *
+ * Rules (fail closed):
+ *   - An upload clip must resolve to the canonical key `uploads/<uid>/<file>`
+ *     where <uid> is the project owner or an accepted collaborator. The key is
+ *     rebuilt from its parts; the caller-supplied URL is never fetched as-is.
+ *   - An AI clip must be `/api/ai/audio/<id>` and <id> must belong to a member
+ *     of the project (or be attached to this project).
+ *   - Anything else, or any clip that fails these checks, aborts the render.
+ *
+ * It also normalises the two clip dialects (render: `startTime` seconds; AI
+ * generator: `startMs`) into the single schema renderCommand.ts consumes.
+ */
+import type { ProjectMix, Track, Clip } from "./renderCommand.ts";
+
+export interface MixPolicy {
+  /** Project owner + accepted collaborators. */
+  memberIds: ReadonlySet<string>;
+  /** AI track ids the members are allowed to use (checked against the DB by the caller). */
+  allowedAiTrackIds: ReadonlySet<string>;
+}
+
+const UUID = "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}";
+const AI_PATH = new RegExp(`^/api/ai/audio/(${UUID})$`);
+// `uploads/<uid>/<file>` anywhere in a path, optionally preceded by one bucket segment.
+const UPLOAD_PATH = /^\/?(?:[^/]+\/)?uploads\/([^/]+)\/([^/]+)$/;
+const MAX_SRC = 2048;
+
+export class MediaOwnershipError extends Error {
+  code = "media_not_permitted";
+  constructor(public readonly src: string) {
+    super(`clip source is not permitted for this project`);
+  }
+}
+
+export type ClipSource =
+  | { kind: "upload"; key: string }
+  | { kind: "ai"; id: string };
+
+/** Pure: decide what a clip `src` refers to, or null if it is not allowed. */
+export function classifyClipSource(src: unknown, policy: MixPolicy): ClipSource | null {
+  if (typeof src !== "string" || src.length === 0 || src.length > MAX_SRC) return null;
+  if (/[\u0000-\u001f\\]/.test(src)) return null;
+
+  const ai = AI_PATH.exec(src);
+  if (ai) {
+    const id = ai[1]!.toLowerCase();
+    return policy.allowedAiTrackIds.has(id) ? { kind: "ai", id } : null;
+  }
+
+  let pathname = src;
+  if (/^https?:\/\//i.test(src)) {
+    try { pathname = decodeURIComponent(new URL(src).pathname); } catch { return null; }
+  }
+  if (pathname.split("/").includes("..")) return null;
+
+  const m = UPLOAD_PATH.exec(pathname);
+  if (!m) return null;
+  const [, uid, file] = m;
+  if (!uid || !file || file === "." || !policy.memberIds.has(uid)) return null;
+  return { kind: "upload", key: `uploads/${uid}/${file}` };
+}
+
+/** Every AI track id referenced by a project's clips (so the caller can verify them in one query). */
+export function referencedAiTrackIds(state: unknown): string[] {
+  const out = new Set<string>();
+  for (const t of tracksOf(state)) {
+    for (const c of clipsOf(t)) {
+      const src = (c as any)?.src;
+      const m = typeof src === "string" ? AI_PATH.exec(src) : null;
+      if (m) out.add(m[1]!.toLowerCase());
+    }
+  }
+  return [...out];
+}
+
+function tracksOf(state: unknown): any[] {
+  const t = (state as any)?.tracks;
+  return Array.isArray(t) ? t : [];
+}
+function clipsOf(track: any): any[] {
+  return Array.isArray(track?.clips) ? track.clips : [];
+}
+
+const clamp = (n: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, n));
+const num = (v: unknown, d: number) => (typeof v === "number" && Number.isFinite(v) ? v : d);
+const ALLOWED_RATES = new Set([44100, 48000, 88200, 96000]);
+
+/**
+ * Build the ProjectMix. Clip `src` values come back as either a canonical
+ * storage key (`uploads/<uid>/<file>`) or `ai:<id>`; the storage adapter knows
+ * how to fetch both. Throws MediaOwnershipError on the first disallowed clip.
+ */
+export function buildProjectMix(state: unknown, policy: MixPolicy): ProjectMix {
+  const s = (state ?? {}) as any;
+  const tracks: Track[] = [];
+
+  for (const [ti, t] of tracksOf(state).entries()) {
+    const clips: Clip[] = [];
+    for (const [ci, c] of clipsOf(t).entries()) {
+      const ref = classifyClipSource(c?.src, policy);
+      if (!ref) throw new MediaOwnershipError(String(c?.src ?? ""));
+      // `startTime` (seconds) is canonical; the AI generator historically wrote `startMs`.
+      const startTime = typeof c?.startTime === "number"
+        ? c.startTime
+        : typeof c?.startMs === "number" ? c.startMs / 1000 : 0;
+      clips.push({
+        id: String(c?.id ?? `clip_${ti}_${ci}`),
+        src: ref.kind === "ai" ? `ai:${ref.id}` : ref.key,
+        startTime: clamp(num(startTime, 0), 0, 86_400),
+      });
+    }
+    // Per-track gain: `gainDb` wins; else convert a linear `volume` (AI tracks) to dB.
+    let gainDb = 0;
+    if (typeof t?.gainDb === "number" && Number.isFinite(t.gainDb)) gainDb = t.gainDb;
+    else if (typeof t?.volume === "number" && t.volume > 0) gainDb = 20 * Math.log10(t.volume);
+    tracks.push({
+      id: String(t?.id ?? `track_${ti}`),
+      gainDb: clamp(gainDb, -60, 24),
+      muted: t?.muted === true,
+      clips,
+    });
+  }
+
+  const rate = num(s.sampleRate, 48000);
+  return {
+    tracks,
+    sampleRate: ALLOWED_RATES.has(rate) ? rate : 48000,
+    masterGainDb: clamp(num(s.masterGainDb, 0), -60, 12),
+  };
+}

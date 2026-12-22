@@ -20,6 +20,7 @@
  *   SW-012  Stripe webhook idempotency uses makeWebhookStore (ON CONFLICT)
  *   SW-013  entitlements table used for subscription lookup (not `users`)
  */
+import { isPaidPlan, priceIdFor } from "../billing/plans.js";
 import express, { Router, Request, Response } from "express";
 import { readdirSync, readFileSync } from "fs";
 import { join } from "path";
@@ -48,7 +49,7 @@ export interface RouteDeps {
   aiQueue?:     Queue;
   stripe?:      Stripe;
   verifyToken:  VerifyTokenFn;
-  config:       { migrateSecret?: string };
+  config:       { migrateSecret?: string; corsOrigins?: string[] };
   logger?:      { info: (o: LogObj, m?: string) => void; warn: (o: LogObj, m?: string) => void; error: (o: LogObj, m?: string) => void };
 }
 
@@ -102,6 +103,13 @@ function getUploadPolicy(contentType: string): UploadPolicy | null {
   if (mime.startsWith("video/")) return { maxBytes: 2 * 1024 ** 3,   label: "video" };
   if (mime.startsWith("image/")) return { maxBytes: 100 * 1024 ** 2, label: "image" };
   return null;
+}
+
+/** Strip anything that could alter the object key; keep it readable. */
+function safeFileName(name: unknown): string {
+  const base = String(name ?? "upload").split(/[\\/]/).pop() ?? "upload";
+  const cleaned = base.replace(/[^A-Za-z0-9._ -]/g, "_").replace(/^\.+/, "").slice(0, 120);
+  return cleaned || "upload";
 }
 
 // ─── Route factory ────────────────────────────────────────────────────────────
@@ -326,7 +334,7 @@ export function createRoutes(deps: RouteDeps): Router {
           }
           return;
         }
-        const objectName = `uploads/${uuidv4()}-${filename}`;
+        const objectName = `uploads/${req.user!.uid}/${uuidv4()}-${safeFileName(filename)}`;
         const { stream: s3Stream, done } = storage.createUploadStream(objectName, mimeType);
 
         let bytes = 0;
@@ -366,8 +374,8 @@ export function createRoutes(deps: RouteDeps): Router {
     // Raw binary upload
     const policy = getUploadPolicy(contentType);
     if (!policy) return res.status(415).json({ error: "unsupported_media_type", contentType });
-    const filename   = (req.headers["x-file-name"] as string) ?? "upload";
-    const objectName = `uploads/${uuidv4()}-${filename}`;
+    const filename   = safeFileName(req.headers["x-file-name"]);
+    const objectName = `uploads/${req.user!.uid}/${uuidv4()}-${filename}`;
     const { stream: s3Stream, done } = storage.createUploadStream(objectName, contentType);
 
     let bytes = 0;
@@ -453,15 +461,32 @@ export function createRoutes(deps: RouteDeps): Router {
     try {
       const _stripe = stripe;
       if (!_stripe) return res.status(503).json({ error: "stripe_not_configured" });
-      const { priceId } = req.body ?? {};
-      if (!priceId) return res.status(400).json({ error: "priceId required" });
+      // The server picks the price. A client may name a plan, never an amount.
+      const { plan, interval = "MONTHLY" } = req.body ?? {};
+      if (!isPaidPlan(plan) || (interval !== "MONTHLY" && interval !== "ANNUAL")) {
+        return res.status(400).json({ error: "invalid_plan" });
+      }
+      const priceId = priceIdFor(plan, interval);
+      if (!priceId) return res.status(503).json({ error: "price_not_configured" });
+      // success/cancel URLs must come from a configured origin, never a raw header.
+      const allowed = deps.config.corsOrigins ?? [];
+      const origin  = (req.headers["origin"] as string | undefined) ?? "";
+      if (allowed.length > 0 && !allowed.includes(origin)) {
+        return res.status(400).json({ error: "origin_not_allowed" });
+      }
+      const uid = req.user!.uid;
       const session = await _stripe.checkout.sessions.create({
         payment_method_types: ["card"],
         line_items: [{ price: priceId, quantity: 1 }],
         mode: "subscription",
-        success_url: `${(req.headers["origin"] as string | undefined) ?? ""}/billing/success?session_id={CHECKOUT_SESSION_ID}`,
-        cancel_url:  `${(req.headers["origin"] as string | undefined) ?? ""}/billing/cancel`,
-        client_reference_id: req.user!.uid,
+        success_url: `${origin}/billing/success?session_id={CHECKOUT_SESSION_ID}`,
+        cancel_url:  `${origin}/billing/cancel`,
+        client_reference_id: uid,
+        ...(req.user!.email ? { customer_email: req.user!.email } : {}),
+        // The uid rides on the subscription so subscription.* webhooks can be
+        // matched to a user even before checkout.session.completed arrives.
+        metadata: { uid, app: "sonicwave" },
+        subscription_data: { metadata: { uid, app: "sonicwave" } },
       });
       res.json({ url: session.url });
     } catch (err: any) {
@@ -491,64 +516,10 @@ export function createRoutes(deps: RouteDeps): Router {
     }
   });
 
-  // SW-012: idempotency via makeWebhookStore (uses ON CONFLICT DO NOTHING).
-  r.post(
-    "/api/billing/webhook",
-    express.raw({ type: "application/json" }),
-    async (req: Request, res: Response) => {
-      const _stripe = stripe;
-      if (!_stripe) return res.status(503).json({ error: "stripe_not_configured" });
-      const sig    = req.headers["stripe-signature"] as string;
-      const secret = process.env.STRIPE_WEBHOOK_SECRET ?? "";
-      let event: any;
-      try {
-        event = _stripe.webhooks.constructEvent(req.body, sig, secret);
-      } catch (err: any) {
-        logger.warn({ err }, "Stripe webhook signature mismatch");
-        return res.status(400).json({ error: "invalid_signature" });
-      }
-
-      const webhookStore = makeWebhookStore(db);
-      const already = await webhookStore.alreadyProcessed(event.id);
-      if (already) return res.json({ received: true, skipped: true });
-
-      try {
-        switch (event.type) {
-          case "customer.subscription.created":
-          case "customer.subscription.updated": {
-            const sub = event.data.object;
-            await db.query(
-              `INSERT INTO entitlements (user_id, plan, stripe_customer_id, subscription_id, current_period_end)
-               VALUES ((SELECT user_id FROM entitlements WHERE stripe_customer_id = $1 LIMIT 1), $2, $1, $3, $4)
-               ON CONFLICT (user_id) DO UPDATE
-                 SET plan = EXCLUDED.plan, subscription_id = EXCLUDED.subscription_id,
-                     current_period_end = EXCLUDED.current_period_end, updated_at = now()`,
-              [
-                sub.customer,
-                sub.items?.data?.[0]?.price?.nickname ?? "paid",
-                sub.id,
-                sub.current_period_end ?? null,
-              ],
-            );
-            break;
-          }
-          case "customer.subscription.deleted": {
-            const sub = event.data.object;
-            await db.query(
-              "UPDATE entitlements SET plan = 'FREE', subscription_id = NULL WHERE stripe_customer_id = $1",
-              [sub.customer],
-            );
-            break;
-          }
-        }
-        await webhookStore.markProcessed(event.id, event.type);
-        res.json({ received: true });
-      } catch (err: any) {
-        logger.error({ err }, "Webhook handler error");
-        res.status(500).json({ error: "internal_error" });
-      }
-    },
-  );
+  // The Stripe webhook is NOT served from this router. It is mounted in server.ts
+  // (at /api/webhooks/stripe and the legacy /api/billing/webhook) BEFORE
+  // express.json(); behind the JSON parser the raw body is gone and every
+  // signature check fails. One handler, one place.
 
   // ── Admin: Run Migrations ─────────────────────────────────────────────────
 

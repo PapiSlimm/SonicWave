@@ -25,10 +25,30 @@ services:
       # Set these in the Render dashboard (never commit real keys)
       - key: STRIPE_SECRET_KEY
         sync: false
+      - key: STRIPE_PRICE_SW_STARTER_MONTHLY
+        sync: false
+      - key: STRIPE_PRICE_SW_STARTER_ANNUAL
+        sync: false
+      - key: STRIPE_PRICE_SW_CREATOR_MONTHLY
+        sync: false
+      - key: STRIPE_PRICE_SW_CREATOR_ANNUAL
+        sync: false
+      - key: STRIPE_PRICE_SW_PRO_MONTHLY
+        sync: false
+      - key: STRIPE_PRICE_SW_PRO_ANNUAL
+        sync: false
+      - key: STRIPE_PRICE_SW_LABEL_MONTHLY
+        sync: false
+      - key: STRIPE_PRICE_SW_LABEL_ANNUAL
+        sync: false
+      - key: STRIPE_PRICE_SW_ENTERPRISE
+        sync: false
       - key: STRIPE_WEBHOOK_SECRET
         sync: false
-      - key: FIREBASE_PROJECT_ID
-        value: gen-lang-client-0237733980
+      # Required at boot (config fails closed). Render generates a strong random
+      # value on first blueprint sync and keeps it stable afterwards.
+      - key: JWT_SECRET
+        generateValue: true
       - key: STORAGE_BUCKET
         sync: false
       - key: AWS_ACCESS_KEY_ID

@@ -33,6 +33,7 @@ test("production rejects wildcard CORS", () => {
         AWS_REGION: "us-east-1",
         AWS_ACCESS_KEY_ID: "AKIAIOSFODNN7EXAMPLE",
         AWS_SECRET_ACCESS_KEY: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        JWT_SECRET: "x".repeat(40),
         CORS_ORIGINS: "*",
       }),
     /Wildcard CORS/,
@@ -50,6 +51,7 @@ test("fully configured production boots", () => {
     AWS_REGION: "us-east-1",
     AWS_ACCESS_KEY_ID: "AKIAIOSFODNN7EXAMPLE",
     AWS_SECRET_ACCESS_KEY: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+    JWT_SECRET: "x".repeat(40),
     CORS_ORIGINS: "https://app.v12.com, https://studio.v12.com",
   });
   assert.equal(cfg.isProduction, true);

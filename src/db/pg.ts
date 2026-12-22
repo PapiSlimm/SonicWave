@@ -88,17 +88,30 @@ export function makeWebhookStore(db: Db) {
     setEntitlement: async (
       uid: string,
       plan: string,
-      opts: { subscriptionId?: string; currentPeriodEnd?: number },
+      opts: { subscriptionId?: string; currentPeriodEnd?: number; customerId?: string },
     ) => {
       await db.query(
-        `INSERT INTO entitlements (user_id, plan, subscription_id, current_period_end, updated_at)
-         VALUES ($1, $2, $3, $4, now())
+        `INSERT INTO entitlements (user_id, plan, subscription_id, current_period_end, stripe_customer_id, updated_at)
+         VALUES ($1, $2, $3, $4, $5, now())
          ON CONFLICT (user_id) DO UPDATE
            SET plan = EXCLUDED.plan,
                subscription_id = EXCLUDED.subscription_id,
                current_period_end = EXCLUDED.current_period_end,
+               stripe_customer_id = COALESCE(EXCLUDED.stripe_customer_id, entitlements.stripe_customer_id),
                updated_at = now()`,
-        [uid, plan, opts.subscriptionId ?? null, opts.currentPeriodEnd ?? null],
+        [uid, plan, opts.subscriptionId ?? null, opts.currentPeriodEnd ?? null, opts.customerId ?? null],
+      );
+    },
+    /** Link a Stripe customer to our user without changing the plan (checkout.session.completed). */
+    linkCustomer: async (uid: string, customerId: string, subscriptionId?: string) => {
+      await db.query(
+        `INSERT INTO entitlements (user_id, plan, stripe_customer_id, subscription_id, updated_at)
+         VALUES ($1, 'FREE', $2, $3, now())
+         ON CONFLICT (user_id) DO UPDATE
+           SET stripe_customer_id = EXCLUDED.stripe_customer_id,
+               subscription_id = COALESCE(EXCLUDED.subscription_id, entitlements.subscription_id),
+               updated_at = now()`,
+        [uid, customerId, subscriptionId ?? null],
       );
     },
     resolveUid: async (args: { customerId?: string; clientReferenceId?: string | null }) => {
