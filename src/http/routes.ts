@@ -39,6 +39,10 @@ import type { Queue } from "bullmq";
 import type { VerifyTokenFn } from "../middleware/auth.js";
 import { makeAuthMiddleware } from "../middleware/auth.js";
 import { logger, type LogObj } from "../lib/logger.js";
+import { pipeline } from "node:stream/promises";
+import { Transform } from "node:stream";
+import { loadMemberIds, loadMixPolicy } from "../audio/projectPolicy.ts";
+import { validateStudioState } from "../audio/studioState.ts";
 
 // ─── Dependency-injection contract ───────────────────────────────────────────
 
@@ -50,6 +54,10 @@ export interface RouteDeps {
   stripe?:      Stripe;
   verifyToken:  VerifyTokenFn;
   config:       { migrateSecret?: string; corsOrigins?: string[] };
+  /** Called after a project save so connected editors can be told a newer version exists. */
+  onProjectChanged?: (projectId: string, version: number) => void;
+  /** Called after an owner removes a collaborator so their live sockets can be dropped. */
+  onCollaboratorRevoked?: (projectId: string, uid: string) => void | Promise<void>;
   logger?:      { info: (o: LogObj, m?: string) => void; warn: (o: LogObj, m?: string) => void; error: (o: LogObj, m?: string) => void };
 }
 
@@ -140,7 +148,12 @@ export function createRoutes(deps: RouteDeps): Router {
     try {
       const uid = req.user!.uid;
       const { rows } = await db.query(
-        "SELECT id, name, bpm, is_public, created_at, updated_at FROM projects WHERE user_id = $1 ORDER BY updated_at DESC",
+        `SELECT p.id, p.name, p.bpm, p.is_public, p.created_at, p.updated_at,
+                CASE WHEN p.user_id = $1 THEN 'owner' ELSE 'editor' END AS role
+           FROM projects p
+          WHERE p.user_id = $1
+             OR EXISTS (SELECT 1 FROM project_collaborators c WHERE c.project_id = p.id AND c.user_id = $1)
+          ORDER BY p.updated_at DESC`,
         [uid],
       );
       res.json(rows);
@@ -153,16 +166,18 @@ export function createRoutes(deps: RouteDeps): Router {
   r.post("/api/projects", authenticate, async (req: Request, res: Response) => {
     try {
       const uid  = req.user!.uid;
-      const name = (req.body?.name as string | undefined) ?? "Untitled Project";
+      const rawName = req.body?.name ?? "Untitled Project";
+      if (typeof rawName !== "string" || !rawName.trim() || rawName.trim().length > 100)
+        return res.status(400).json({ error: "invalid_project_name" });
+      const name = rawName.trim();
       const id   = uuidv4();
-      await db.query(
-        "INSERT INTO projects (id, name, user_id) VALUES ($1, $2, $3)",
-        [id, name, uid],
-      );
-      await db.query(
-        "INSERT INTO project_states (project_id, state, ydoc, version) VALUES ($1, $2::jsonb, $3, 0)",
-        [id, JSON.stringify({}), Buffer.alloc(0)],
-      );
+      await withTransaction(db, async (tx) => {
+        await tx.query("INSERT INTO projects (id, name, user_id) VALUES ($1, $2, $3)", [id, name, uid]);
+        await tx.query(
+          "INSERT INTO project_states (project_id, state, ydoc, version) VALUES ($1, $2::jsonb, $3, 0)",
+          [id, JSON.stringify({ tracks: [] }), Buffer.alloc(0)],
+        );
+      });
       res.status(201).json({ id, name, user_id: uid });
     } catch (err: any) {
       logger.error({ err }, "POST /api/projects failed");
@@ -187,7 +202,7 @@ export function createRoutes(deps: RouteDeps): Router {
         "SELECT id, name, bpm, is_public, created_at, updated_at FROM projects WHERE id = $1",
         [(req.params["id"] as string)],
       );
-      res.json({ ...project, state: state?.state ?? null, version: state?.version ?? 0 });
+      res.json({ ...project, role: isOwner ? "owner" : "editor", state: state?.state ?? null, version: state?.version ?? 0 });
     } catch (err: any) {
       logger.error({ err }, "GET /api/projects/:id failed");
       res.status(500).json({ error: "internal_error" });
@@ -196,7 +211,7 @@ export function createRoutes(deps: RouteDeps): Router {
 
   r.patch(
     "/api/projects/:id",
-    express.json({ limit: "50mb" }),
+    express.json({ limit: "2mb" }),
     authenticate,
     async (req: Request, res: Response) => {
       const projectId = (req.params["id"] as string);
@@ -210,7 +225,20 @@ export function createRoutes(deps: RouteDeps): Router {
         if (!isOwner && !isCollab) return res.status(403).json({ error: "forbidden" });
 
         const { op }             = req.body ?? {};
-        const expectedVersion    = (req.body?.expectedVersion as number | undefined) ?? 0;
+        const expectedVersion    = req.body?.expectedVersion;
+        const nextState          = op?.nextState;
+        if (!Number.isSafeInteger(expectedVersion) || expectedVersion < 0 ||
+            !nextState || typeof nextState !== "object" || Array.isArray(nextState)) {
+          return res.status(400).json({ error: "invalid_project_state" });
+        }
+
+        // L100.2: validate shape + limits, and reject any clip whose media is not
+        // a project member's upload or AI track. Stored in canonical form.
+        const policy = await loadMixPolicy(db, projectId, nextState);
+        if (!policy) return res.status(404).json({ error: "not_found" });
+        const checked = validateStudioState(nextState, policy);
+        if (!checked.ok) return res.status(checked.error === "ungranted_media" ? 403 : 400).json({ error: checked.error });
+        const safeState = checked.state as { name?: string; bpm?: number };
 
         // SW-011: wrap state update + event insert in a single transaction.
         const result = await withTransaction(db, async (txDb) => {
@@ -218,7 +246,11 @@ export function createRoutes(deps: RouteDeps): Router {
             txDb,
             projectId,
             expectedVersion,
-            op?.nextState ?? req.body,
+            safeState,
+          );
+          await txDb.query(
+            "UPDATE projects SET updated_at = now(), bpm = COALESCE($2, bpm), name = COALESCE($3, name) WHERE id = $1",
+            [projectId, safeState.bpm ?? null, safeState.name ?? null],
           );
           await txDb.query(
             `INSERT INTO project_events (project_id, user_id, event_type, payload, version)
@@ -227,6 +259,7 @@ export function createRoutes(deps: RouteDeps): Router {
           );
           return r;
         });
+        deps.onProjectChanged?.(projectId, result.version);
         res.json({ success: true, version: result.version });
       } catch (err: any) {
         // SW-010: pg.ts throws { code: "VERSION_CONFLICT" }
@@ -251,6 +284,97 @@ export function createRoutes(deps: RouteDeps): Router {
     } catch (err: any) {
       logger.error({ err }, "DELETE /api/projects/:id failed");
       res.status(500).json({ error: "internal_error" });
+    }
+  });
+
+  // ── Owner-managed collaborators (L100.2) ────────────────────────────────────
+  // Only the project owner can list, add or remove collaborators. Grants go to
+  // existing SonicWave accounts, looked up by e-mail.
+  const isProjectOwner = async (projectId: string, uid: string) =>
+    (await makeProjectAuthz(db).getProjectOwner(projectId)) === uid;
+
+  r.get("/api/projects/:id/collaborators", authenticate, async (req: Request, res: Response) => {
+    try {
+      const pid = String(req.params["id"]);
+      if (!await isProjectOwner(pid, req.user!.uid)) return res.status(403).json({ error: "owner_required" });
+      const { rows } = await db.query(
+        `SELECT u.id, u.email, u.display_name, c.role
+           FROM project_collaborators c JOIN users u ON u.id = c.user_id
+          WHERE c.project_id = $1 ORDER BY u.email`,
+        [pid],
+      );
+      res.json(rows);
+    } catch (err: any) {
+      logger.error({ err }, "GET collaborators failed");
+      res.status(500).json({ error: "internal_error" });
+    }
+  });
+
+  r.post("/api/projects/:id/collaborators", authenticate, async (req: Request, res: Response) => {
+    try {
+      const pid = String(req.params["id"]);
+      const uid = req.user!.uid;
+      if (!await isProjectOwner(pid, uid)) return res.status(403).json({ error: "owner_required" });
+      const email = req.body?.email;
+      if (typeof email !== "string" || email.length > 254 || !/^\S+@\S+\.\S+$/.test(email.trim()))
+        return res.status(400).json({ error: "invalid_email" });
+      const { rows: [user] } = await db.query<{ id: string }>(
+        "SELECT id FROM users WHERE lower(email) = lower($1)", [email.trim()],
+      );
+      // Same answer for "no such account" and "that's you": no account enumeration.
+      if (!user || user.id === uid) return res.status(404).json({ error: "collaborator_not_available" });
+      await db.query(
+        "INSERT INTO project_collaborators (project_id, user_id, role) VALUES ($1, $2, 'editor') ON CONFLICT (project_id, user_id) DO NOTHING",
+        [pid, user.id],
+      );
+      res.status(201).json({ id: user.id, role: "editor" });
+    } catch (err: any) {
+      logger.error({ err }, "POST collaborators failed");
+      res.status(500).json({ error: "internal_error" });
+    }
+  });
+
+  r.delete("/api/projects/:id/collaborators/:uid", authenticate, async (req: Request, res: Response) => {
+    try {
+      const pid = String(req.params["id"]);
+      const target = String(req.params["uid"]);
+      if (!await isProjectOwner(pid, req.user!.uid)) return res.status(403).json({ error: "owner_required" });
+      await db.query("DELETE FROM project_collaborators WHERE project_id = $1 AND user_id = $2", [pid, target]);
+      await deps.onCollaboratorRevoked?.(pid, target);
+      res.json({ success: true });
+    } catch (err: any) {
+      logger.error({ err }, "DELETE collaborator failed");
+      res.status(500).json({ error: "internal_error" });
+    }
+  });
+
+  // ── Authorized studio media playback (L100.2) ───────────────────────────────
+  // The studio decodes audio in the browser, so uploads are streamed through the
+  // API after a membership check instead of exposing bucket URLs. The uploader
+  // must be a current project member (same rule the render uses).
+  r.get("/api/projects/:id/media/:owner/:file/content", authenticate, async (req: Request, res: Response) => {
+    try {
+      const pid = String(req.params["id"]);
+      const owner = String(req.params["owner"]);
+      const file = String(req.params["file"]);
+      if (!file || file === "." || file === ".." || /[\/\\\u0000-\u001f]/.test(file) || /[\/\\\u0000-\u001f]/.test(owner))
+        return res.status(404).json({ error: "not_found" });
+      const members = await loadMemberIds(db, pid);
+      if (!members || !members.has(req.user!.uid) || !members.has(owner))
+        return res.status(404).json({ error: "not_found" });
+      const body = await storage.openAudio(`uploads/${owner}/${file}`);
+      let n = 0;
+      const bound = new Transform({
+        transform(chunk: Buffer, _enc, cb) { n += chunk.length; cb(n > 100 * 1024 ** 2 ? new Error("media limit") : null, chunk); },
+      });
+      res.setHeader("Content-Type", "application/octet-stream");
+      res.setHeader("Cache-Control", "private, no-store");
+      await pipeline(body, bound, res);
+    } catch (err: any) {
+      if (res.headersSent) { res.destroy(); return; }
+      if (err?.name === "NoSuchKey") return res.status(404).json({ error: "not_found" });
+      logger.error({ err: err?.message }, "studio media stream failed");
+      res.status(503).json({ error: "media_unavailable" });
     }
   });
 
@@ -406,8 +530,10 @@ export function createRoutes(deps: RouteDeps): Router {
   r.post("/api/jobs/render", authenticate, async (req: Request, res: Response) => {
     try {
       const uid = req.user!.uid;
-      const { projectId, format = "wav", quality = "high" } = req.body ?? {};
+      const { projectId, format = "wav", quality = "high", expectedVersion } = req.body ?? {};
       if (!projectId) return res.status(400).json({ error: "projectId required" });
+      if (expectedVersion !== undefined && (!Number.isSafeInteger(expectedVersion) || expectedVersion < 0))
+        return res.status(400).json({ error: "invalid_version" });
 
       const authz = makeProjectAuthz(db);
       const owner = await authz.getProjectOwner(projectId);
@@ -415,7 +541,16 @@ export function createRoutes(deps: RouteDeps): Router {
       const isCollab = owner !== uid && await authz.isCollaborator(projectId, uid);
       if (owner !== uid && !isCollab) return res.status(403).json({ error: "forbidden" });
 
-      const job = await audioQueue.add("render", { projectId, uid, format, quality });
+      // Render exactly the saved version the studio is showing (409 if it moved on).
+      const { rows: [cur] } = await db.query<{ version: number }>(
+        "SELECT version FROM project_states WHERE project_id = $1", [projectId],
+      );
+      if (!cur) return res.status(404).json({ error: "not_found" });
+      const version = Number(cur.version);
+      if (expectedVersion !== undefined && expectedVersion !== version)
+        return res.status(409).json({ error: "version_conflict" });
+
+      const job = await audioQueue.add("render", { projectId, uid, format, quality, expectedVersion: version });
       res.status(202).json({ jobId: job.id });
     } catch (err: any) {
       logger.error({ err }, "POST /api/jobs/render failed");

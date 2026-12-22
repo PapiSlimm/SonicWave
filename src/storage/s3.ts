@@ -106,6 +106,15 @@ export class S3Storage implements StoragePort {
    * Stream a local file to S3 using multipart upload (handles files of any size).
    * Returns a public or presigned URL for the uploaded object.
    */
+  /** Open a stored object for streaming through the authenticated studio proxy (100 MB cap). */
+  async openAudio(key: string): Promise<Readable> {
+    const response = await this.client.send(new GetObjectCommand({ Bucket: this.cfg.bucket, Key: key }));
+    if (!response.Body) throw new Error("empty media object");
+    const body = response.Body as Readable;
+    if ((response.ContentLength ?? 0) > 100 * 1024 ** 2) { body.destroy(); throw new Error("media exceeds studio limit"); }
+    return body;
+  }
+
   async upload(localPath: string, key: string): Promise<string> {
     const fileStream = createReadStream(localPath);
 

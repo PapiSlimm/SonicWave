@@ -21,7 +21,7 @@ export interface StoragePort {
 
 export interface RenderDeps {
   storage: StoragePort;
-  loadProjectMix: (projectId: string) => Promise<ProjectMix>;
+  loadProjectMix: (projectId: string, expectedVersion?: number) => Promise<ProjectMix>;
   onProgress?: (pct: number) => void | Promise<void>;
   ffmpegPath?: string; // default "ffmpeg"
 }
@@ -36,7 +36,10 @@ function runFfmpeg(ffmpeg: string, args: string[]): Promise<void> {
   return new Promise((resolve, reject) => {
     const proc = spawn(ffmpeg, args, { stdio: ["ignore", "ignore", "pipe"] });
     let stderr = "";
-    proc.stderr.on("data", (d) => (stderr += d.toString()));
+    proc.stderr.on("data", (d) => (stderr = (stderr + d.toString()).slice(-4096)));
+    const timer = setTimeout(() => proc.kill("SIGKILL"), 10 * 60 * 1000);
+    proc.once("close", () => clearTimeout(timer));
+    proc.once("error", () => clearTimeout(timer));
     proc.on("error", reject);
     proc.on("close", (code) =>
       code === 0 ? resolve() : reject(new Error(`ffmpeg exited ${code}: ${stderr.slice(-500)}`)),
@@ -48,16 +51,23 @@ export async function runRender(
   projectId: string,
   jobId: string,
   deps: RenderDeps,
+  expectedVersion?: number,
 ): Promise<RenderResult> {
   const ffmpeg = deps.ffmpegPath ?? "ffmpeg";
   const workDir = await fs.mkdtemp(path.join(os.tmpdir(), `render-${jobId}-`));
   try {
-    const mix = await deps.loadProjectMix(projectId);
+    const mix = await deps.loadProjectMix(projectId, expectedVersion);
 
     // Materialize remote clips locally, rewriting src to local paths.
+    // Muted tracks and tracks silenced by another track's solo are never fetched.
+    const soloed = mix.tracks.some((t) => t.solo && !t.muted);
+    let totalBytes = 0;
     for (const track of mix.tracks) {
+      if (track.muted || (soloed && !track.solo)) continue;
       for (const clip of track.clips) {
         clip.src = await deps.storage.fetchToLocal(clip.src);
+        totalBytes += (await fs.stat(clip.src)).size;
+        if (totalBytes > 1024 ** 3) throw new Error("Render exceeds input byte budget");
       }
     }
     await deps.onProgress?.(25);
@@ -89,7 +99,7 @@ export function createRenderWorker(WorkerCtor: any, connection: unknown, deps: R
       const result = await runRender(job.data.projectId, String(job.id), {
         ...deps,
         onProgress: (pct) => job.updateProgress(pct),
-      });
+      }, Number.isSafeInteger(job.data.expectedVersion) ? job.data.expectedVersion : undefined);
       return result; // { key, url, bytes } — a REAL artifact, persisted
     },
     { connection, concurrency: 2, limiter: { max: 10, duration: 1000 } },

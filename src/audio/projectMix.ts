@@ -113,7 +113,11 @@ export function buildProjectMix(state: unknown, policy: MixPolicy): ProjectMix {
       clips.push({
         id: String(c?.id ?? `clip_${ti}_${ci}`),
         src: ref.kind === "ai" ? `ai:${ref.id}` : ref.key,
-        startTime: clamp(num(startTime, 0), 0, 86_400),
+        startTime: clamp(num(startTime, 0), 0, 3600),
+        // Non-destructive trim written by the studio (seconds into the source / length played).
+        sourceOffsetSec: clamp(num(c?.sourceOffsetSec, 0), 0, 3600),
+        ...(typeof c?.durationSec === "number" && Number.isFinite(c.durationSec) && c.durationSec > 0
+          ? { durationSec: clamp(c.durationSec, 0.01, 3600) } : {}),
       });
     }
     // Per-track gain: `gainDb` wins; else convert a linear `volume` (AI tracks) to dB.
@@ -124,6 +128,8 @@ export function buildProjectMix(state: unknown, policy: MixPolicy): ProjectMix {
       id: String(t?.id ?? `track_${ti}`),
       gainDb: clamp(gainDb, -60, 24),
       muted: t?.muted === true,
+      solo: t?.solo === true,
+      pan: clamp(num(t?.pan, 0), -1, 1),
       clips,
     });
   }

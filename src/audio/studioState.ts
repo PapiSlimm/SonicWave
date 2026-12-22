@@ -1,0 +1,68 @@
+/**
+ * Validation of the studio project state written by PATCH /api/projects/:id (L100.2).
+ *
+ * Structural limits mirror studio/model.js (64 tracks, 128 clips, 1 hour).
+ * Every clip source is checked against the project's ownership policy, so a
+ * saved project can never reference another user's media; accepted sources are
+ * stored in canonical form (`uploads/<uid>/<file>` or `/api/ai/audio/<id>`).
+ */
+import { z } from "zod";
+import { classifyClipSource, type MixPolicy } from "./projectMix.ts";
+
+const finite = z.number().finite();
+const clip = z.object({
+  id: z.string().min(1).max(128),
+  src: z.string().min(1).max(2048),
+  name: z.string().max(120).optional(),
+  startTime: finite.min(0).max(3600).optional(),
+  startMs: finite.min(0).max(3_600_000).optional(),
+  sourceOffsetSec: finite.min(0).max(3600).optional(),
+  durationSec: finite.min(0.01).max(3600).optional(),
+});
+const track = z.object({
+  id: z.string().min(1).max(128),
+  name: z.string().max(120).optional(),
+  color: z.string().max(16).optional(),
+  gainDb: finite.min(-96).max(18).optional(),
+  pan: finite.min(-1).max(1).optional(),
+  muted: z.boolean().optional(),
+  solo: z.boolean().optional(),
+  clips: z.array(clip).max(128),
+});
+const schema = z.object({
+  name: z.string().trim().min(1).max(100).optional(),
+  bpm: z.number().int().min(40).max(240).optional(),
+  masterGainDb: finite.min(-96).max(18).optional(),
+  sampleRate: z.union([z.literal(44100), z.literal(48000), z.literal(96000)]).optional(),
+  tracks: z.array(track).max(64),
+}).superRefine((p, ctx) => {
+  const clips = p.tracks.flatMap((t) => t.clips);
+  if (clips.length > 128) ctx.addIssue({ code: "custom", message: "too_many_clips" });
+  if (new Set(p.tracks.map((t) => t.id)).size !== p.tracks.length) ctx.addIssue({ code: "custom", message: "duplicate_track_id" });
+  if (new Set(clips.map((c) => c.id)).size !== clips.length) ctx.addIssue({ code: "custom", message: "duplicate_clip_id" });
+  for (const c of clips) {
+    const start = c.startTime ?? (c.startMs ?? 0) / 1000;
+    if (start + (c.durationSec ?? 0) > 3600.001 || (c.sourceOffsetSec ?? 0) + (c.durationSec ?? 0) > 3600.001)
+      ctx.addIssue({ code: "custom", message: "clip_out_of_bounds" });
+  }
+});
+
+export type StudioStateResult =
+  | { ok: true; state: Record<string, unknown> }
+  | { ok: false; error: "invalid_mix" | "ungranted_media" };
+
+export function validateStudioState(raw: unknown, policy: MixPolicy): StudioStateResult {
+  const parsed = schema.safeParse(raw);
+  if (!parsed.success) return { ok: false, error: "invalid_mix" };
+  const out = structuredClone(parsed.data) as any;
+  for (const t of out.tracks) {
+    for (const c of t.clips) {
+      const ref = classifyClipSource(c.src, policy);
+      if (!ref) return { ok: false, error: "ungranted_media" };
+      c.src = ref.kind === "ai" ? `/api/ai/audio/${ref.id}` : ref.key;
+      if (c.startTime === undefined) c.startTime = (c.startMs ?? 0) / 1000;
+      delete c.startMs;
+    }
+  }
+  return { ok: true, state: out };
+}

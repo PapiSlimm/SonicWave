@@ -29,7 +29,9 @@ import { makeJwtVerify } from "./middleware/auth.ts";
 import { createAuthRoutes } from "./auth/authRoutes.ts";
 import { rateLimit, redisRateStore } from "./security/rateLimit.ts";
 import { mergeAndSaveDoc } from "./realtime/docStore.ts";
-import { buildProjectMix, referencedAiTrackIds, type MixPolicy } from "./audio/projectMix.ts";
+import { buildProjectMix } from "./audio/projectMix.ts";
+import { loadMixPolicy } from "./audio/projectPolicy.ts";
+import { mountStudio } from "./http/studio.ts";
 import { promises as fsp } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -152,6 +154,9 @@ async function main() {
   // ── Auth routes (register / login / me — no Google dependency) ─────────────
   app.use("/api/auth", createAuthRoutes({ db, jwtSecret, logger }));
 
+  // ── SonicWave Studio (L100.2) — same origin as the API: no CORS, no token in URLs ──
+  mountStudio(app);
+
   app.get("/", (_req, res) => res.json({
     service:  "SonicWave API",
     version:  process.env.npm_package_version ?? "1.0.0",
@@ -175,6 +180,9 @@ async function main() {
   const audioQueue = new Queue("audio-processing", { connection: redis });
   const authz      = makeProjectAuthz(db);
 
+  // Socket.IO is created further down; routes reach it through this late-bound reference.
+  let ioRef: Server | null = null;
+
   app.use(createRoutes({
     db,
     storage,
@@ -183,6 +191,12 @@ async function main() {
     verifyToken,
     stripe,
     logger,
+    // Tell connected editors a newer saved version exists; drop a revoked collaborator's sockets.
+    onProjectChanged: (pid, version) => { ioRef?.to(pid).emit("project_saved", { version }); },
+    onCollaboratorRevoked: async (pid, uid) => {
+      if (!ioRef) return;
+      for (const s of await ioRef.in(pid).fetchSockets()) if (s.data?.uid === uid) s.disconnect(true);
+    },
   }));
 
   // ── AI music generation ─────────────────────────────────────────────────────
@@ -192,6 +206,7 @@ async function main() {
     getProjectOwner: authz.getProjectOwner,
     isCollaborator:  authz.isCollaborator,
     logger,
+    onProjectChanged: (pid) => { ioRef?.to(pid).emit("project_saved", {}); },
     withTx: (fn) => withTransaction(db, (tx) => fn(tx.query.bind(tx))),
     // SW-015: resolve the user's current plan from the entitlements table.
     getUserPlan: async (uid) => {
@@ -210,6 +225,7 @@ async function main() {
     cors: { origin: config.corsOrigins, methods: ["GET", "POST"], credentials: true },
   });
   io.adapter(createAdapter(redis, subRedis));
+  ioRef = io;
 
   initCollaborationGateway(io, {
     verifyToken,
@@ -249,28 +265,16 @@ async function main() {
       storage: storagePort,
       // L100.1: the mix is built under an ownership policy — every clip must be a
       // member's upload or an AI track of this project's members, else the render fails.
-      loadProjectMix: async (pid) => {
-        const { rows } = await db.query<{ state: any }>(
-          "SELECT state FROM project_states WHERE project_id = $1", [pid],
+      loadProjectMix: async (pid, expectedVersion) => {
+        const { rows } = await db.query<{ state: any; version: number }>(
+          "SELECT state, version FROM project_states WHERE project_id = $1", [pid],
         );
+        // The studio renders the exact saved version it shows; a newer save aborts the job.
+        if (expectedVersion !== undefined && rows[0] && Number(rows[0].version) !== expectedVersion)
+          throw new Error("project_version_changed");
         const state = rows[0]?.state ?? { tracks: [] };
-        const owner = await authz.getProjectOwner(pid);
-        if (!owner) throw new Error("project_not_found");
-        const { rows: collabs } = await db.query<{ user_id: string }>(
-          "SELECT user_id FROM project_collaborators WHERE project_id = $1", [pid],
-        );
-        const memberIds = new Set<string>([owner, ...collabs.map((c) => c.user_id)]);
-        const refs = referencedAiTrackIds(state);
-        let allowedAiTrackIds = new Set<string>();
-        if (refs.length > 0) {
-          const { rows: ok } = await db.query<{ id: string }>(
-            `SELECT id FROM generated_tracks
-              WHERE id = ANY($1::text[]) AND (user_id = ANY($2::text[]) OR project_id = $3)`,
-            [refs, [...memberIds], pid],
-          );
-          allowedAiTrackIds = new Set(ok.map((r) => r.id.toLowerCase()));
-        }
-        const policy: MixPolicy = { memberIds, allowedAiTrackIds };
+        const policy = await loadMixPolicy(db, pid, state);
+        if (!policy) throw new Error("project_not_found");
         return buildProjectMix(state, policy);
       },
     },

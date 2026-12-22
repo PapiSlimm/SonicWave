@@ -12,11 +12,15 @@ export interface Clip {
   id: string;
   src: string; // absolute path or storage-fetched local path
   startTime: number; // seconds
+  sourceOffsetSec?:number;
+  durationSec?:number;
 }
 export interface Track {
   id: string;
   gainDb?: number; // per-track gain in dB (default 0)
   muted?: boolean;
+  solo?:boolean;
+  pan?:number; // stereo balance, -1 left, +1 right
   clips: Clip[];
 }
 export interface ProjectMix {
@@ -48,8 +52,9 @@ export function buildMixArgs(project: ProjectMix, outputPath: string): MixPlan {
   const filters: string[] = [];
   const mixLabels: string[] = [];
 
+  const soloed=project.tracks.some(t=>t.solo&&!t.muted);
   for (const track of project.tracks) {
-    if (track.muted) continue;
+    if (track.muted || (soloed&&!track.solo)) continue;
     const gainDb = track.gainDb ?? 0;
     for (const clip of track.clips) {
       const idx = inputs.length;
@@ -59,6 +64,13 @@ export function buildMixArgs(project: ProjectMix, outputPath: string): MixPlan {
       // adelay needs a per-channel list; "all=1" applies to every channel.
       const parts = [`[${idx}:a]`];
       const chain: string[] = [];
+      const offset=clip.sourceOffsetSec??0;
+      if (offset>0||clip.durationSec!==undefined) {
+        chain.push(`atrim=start=${offset}${clip.durationSec===undefined?"":":duration="+clip.durationSec}`,"asetpts=PTS-STARTPTS");
+      }
+      chain.push("aformat=channel_layouts=stereo");
+      const pan=track.pan??0;
+      if(pan!==0)chain.push(`pan=stereo|c0=${Math.min(1,1-pan)}*c0|c1=${Math.min(1,1+pan)}*c1`);
       if (delayMs > 0) chain.push(`adelay=${delayMs}:all=1`);
       if (gainDb !== 0) chain.push(`volume=${gainDb}dB`);
       if (chain.length === 0) chain.push("anull");
@@ -76,7 +88,7 @@ export function buildMixArgs(project: ProjectMix, outputPath: string): MixPlan {
     return { inputs: [], args, outputPath };
   }
 
-  const inputArgs = inputs.flatMap((p) => ["-i", p]);
+  const inputArgs = inputs.flatMap((p) => ["-protocol_whitelist","file,pipe","-format_whitelist","wav,mp3,flac,ogg,aiff,mov,matroska,webm,aac","-i",p]);
   const masterChain = [
     `amix=inputs=${mixLabels.length}:normalize=0`,
     ...(masterGainDb !== 0 ? [`volume=${masterGainDb}dB`] : []),
@@ -89,8 +101,9 @@ export function buildMixArgs(project: ProjectMix, outputPath: string): MixPlan {
     ...inputArgs,
     "-filter_complex", filtergraph,
     "-map", "[out]",
+    "-t", "3600",
     "-c:a", "pcm_s24le",
-    "-ar", String(sampleRate),
+    "-ac", "2", "-ar", String(sampleRate),
     "-y", outputPath,
   ];
   return { inputs, args, outputPath };

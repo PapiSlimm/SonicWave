@@ -38,6 +38,8 @@ export interface MusicGenDeps {
   getUserPlan: (uid: string) => Promise<Plan>;
   /** Run `fn` in one DB transaction (needed for the atomic quota reservation). */
   withTx: WithTx;
+  /** Called after a generated track is appended to a project's timeline. */
+  onProjectChanged?: (projectId: string) => void;
 }
 
 const MAX_STYLE = 2000;
@@ -198,6 +200,7 @@ export function createMusicGen(deps: MusicGenDeps): Router {
       }
     }
 
+    if (addedToProject && projectId) deps.onProjectChanged?.(projectId);
     deps.logger.info({ id, projectId: projectId || null, addedToProject }, "ai track generated");
     return res.json({ trackId: id, audioUrl, title, durationMs, addedToProject });
   });

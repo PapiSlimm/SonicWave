@@ -25,6 +25,7 @@ COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
 COPY --from=build /app/dist ./dist
 COPY migrations ./migrations
+COPY studio ./studio
 # Cloud Run injects PORT; the app reads process.env.PORT (see src/config).
 EXPOSE 8080
 # Liveness/readiness probes hit /health/live and /health/ready.

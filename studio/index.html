@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+ <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+ <meta name="color-scheme" content="dark"><title>SonicWave Studio</title>
+ <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+ <a class="brand" href="/studio/" aria-label="SonicWave Studio"><span class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span><span>SONIC<span class="brand-wave">WAVE</span><small>STUDIO</small></span></a>
+ <div class="header-project"><span class="subtle-label">SESSION</span><input id="session-name" aria-label="Session name" maxlength="100" value="Neon afterhours"><span id="save-status" class="status-chip">Loading studio</span></div>
+ <div class="header-actions"><button id="account" class="quiet"><span class="online-dot"></span><span id="account-label">Local workspace</span></button><button id="save" class="button">Save</button><button id="export" class="button primary">Export WAV <span>↗</span></button></div>
+</header>
+<section class="transport" aria-label="Playback controls">
+ <div class="transport-group"><button id="back" class="icon-btn" aria-label="Return to start" title="Return to start">|◀</button><button id="play" class="play-button" aria-label="Play" title="Space to play">▶</button><button id="stop" class="icon-btn" aria-label="Stop">■</button><button id="record" class="icon-btn record" aria-label="Record microphone" title="Record microphone"><i></i></button><button id="loop" class="icon-btn" aria-label="Toggle loop" aria-pressed="false" title="Loop session">↻</button></div>
+ <div class="time-display"><span class="subtle-label">POSITION</span><output id="time">00:00.0</output></div>
+ <div class="transport-metric"><label for="bpm">TEMPO</label><div><input id="bpm" type="number" min="40" max="240" value="120" aria-label="Tempo"> <span>BPM</span></div></div>
+ <div class="transport-metric signature"><span class="subtle-label">TIME SIGNATURE</span><strong>4/4</strong></div>
+ <div class="transport-end"><div class="meter-block"><span>MASTER LEVEL</span><div class="peak-meter"><i id="master-peak"></i></div></div><button id="undo" class="icon-btn" aria-label="Undo" title="Undo (Ctrl+Z)">↶</button><button id="redo" class="icon-btn" aria-label="Redo" title="Redo">↷</button></div>
+</section>
+<main class="workspace">
+ <aside class="sidebar">
+  <div class="side-content">
+   <div class="section-caption">WORKSPACE</div>
+   <button class="nav-item selected" id="nav-arrange"><span class="nav-symbol">▤</span> Arrangement</button>
+   <button class="nav-item" id="nav-projects"><span class="nav-symbol">▣</span> Projects</button>
+   <button class="nav-item" id="nav-ai"><span class="nav-symbol ai-symbol">✦</span> AI Music</button>
+   <button class="nav-item" id="nav-share"><span class="nav-symbol">♧</span> Collaborate</button>
+   <div class="side-divider"></div>
+   <div class="section-caption caption-row"><span>AUDIO LIBRARY</span><button id="import-side" class="mini-add" aria-label="Import audio">+</button></div>
+   <button id="dropzone" class="dropzone"><span class="import-mark">⇧</span><strong>Import audio</strong><span>Drop a file or browse</span></button>
+   <div id="library-list" class="library-list"></div>
+   <div class="side-divider"></div>
+   <div class="section-caption">PROJECTS</div>
+   <div id="sidebar-projects" class="sidebar-projects"></div>
+   <button id="new-project" class="new-project">+ New session</button>
+  </div>
+  <div class="connection"><span id="connection-dot" class="connection-dot"></span><div><strong id="connection-label">Local audio engine</strong><small id="connection-detail">Audio stays on this device</small></div></div>
+ </aside>
+ <section class="center">
+  <div class="arrangement-header"><div><h1>Arrangement</h1><span id="track-summary">0 tracks · 0 clips</span></div><div class="arrange-tools"><button id="import-main" class="button">Import</button><button id="projects-main" class="button mobile-projects">Projects</button><button id="add-track" class="button"><span>＋</span> Track</button><button id="snap" class="button compact active" aria-pressed="true" title="Snap to sixteenth-note grid">Snap</button><div class="zoom-controls"><button id="zoom-out" class="icon-btn" aria-label="Zoom out">−</button><span id="zoom-label">100%</span><button id="zoom-in" class="icon-btn" aria-label="Zoom in">+</button></div></div></div>
+  <div id="timeline-scroll" class="timeline-scroll" tabindex="0" aria-label="Multitrack timeline"><div id="timeline" class="timeline"></div></div>
+  <div class="edit-bar"><div><button id="split" class="button compact" title="Split at playhead (S)">✂ Split</button><button id="duplicate" class="button compact">▣ Duplicate</button><button id="delete-clip" class="button compact danger-hover">Delete clip</button></div><small id="edit-hint">Drag clips to move · click ruler to seek</small></div>
+  <section class="mixer-panel" aria-label="Mixing console"><div class="mixer-title"><div><h2>Mixing console</h2><span>Channel gain · stereo balance · solo / mute</span></div><button id="toggle-mixer" class="button compact" aria-expanded="true">Collapse</button></div><div id="mixer" class="mixer"></div></section>
+ </section>
+ <aside class="inspector">
+  <div class="inspector-head"><h2>Inspector</h2><span id="inspector-type">Audio clip</span></div>
+  <div id="inspector-body"></div>
+  <div class="inspector-foot"><strong>Audio engine</strong><div><span>Sample rate</span><span>48 kHz</span></div><div><span>Export</span><span>WAV</span></div><div><span>Mode</span><span id="engine-mode">Browser</span></div></div>
+ </aside>
+</main>
+<footer class="footer"><span id="message" role="status" aria-live="polite">Initializing original demo audio…</span><span class="footer-shortcuts">Space · Play/Pause &nbsp; S · Split &nbsp; Ctrl+S · Save</span><span>SonicWave L100.2</span></footer>
+<input type="file" id="file-input" accept="audio/*,.wav,.mp3,.m4a,.flac,.ogg,.webm" hidden multiple>
+<dialog id="dialog"><div class="dialog-head"><h2 id="dialog-title"></h2><button id="dialog-close" aria-label="Close dialog">×</button></div><div id="dialog-content"></div></dialog>
+<template id="empty-template"><div class="empty-track">Drop audio here or use Import audio</div></template>
+<script type="module" src="app.js"></script>
+</body>
+</html>
