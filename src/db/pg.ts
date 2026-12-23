@@ -9,6 +9,7 @@
  * `pg` is imported lazily so the pure modules/tests don't require it.
  */
 import type { Pool as PgPool } from "pg";
+import { logger } from "../lib/logger.ts";
 
 export interface Db {
   query<T = any>(text: string, params?: unknown[]): Promise<{ rows: T[] }>;
@@ -34,6 +35,8 @@ export async function createDb(databaseUrl: string): Promise<Db> {
         ? { rejectUnauthorized: false }
         : { rejectUnauthorized: true },
   });
+  // Idle pool connection loss must not become an uncaught EventEmitter error.
+  pool.on("error",()=>logger.warn({component:"postgres_pool"},"Idle database connection lost"));
   const facade: Db & { __pool: PgPool } = {
     __pool: pool,
     query: (text, params) => pool.query(text, params as any[]) as any,

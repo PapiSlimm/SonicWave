@@ -13,7 +13,7 @@ const req=async(path,{method='GET',token,json,body,headers={}}={})=>fetch(new UR
 const expect=async(path,options,status)=>{const r=await req(path,options);assert.equal(r.status,status,path+' returned unexpected status');return r;};
 let owner,pid;
 try{
- await expect('/health/ready',{},200);
+ const health=await (await expect('/health/ready',{},200)).json();assert.deepEqual(health.checks,{database:'ok',redis:'ok',storage:'ok',worker:'ok'});
  const register=async()=>{const email='sw-smoke-'+randomUUID()+'@example.test';const r=await expect('/api/auth/register',{method:'POST',json:{email,password:randomUUID()+'-test'}},201);return {...await r.json(),email};};
  owner=await register();const editor=await register(),third=await register();
  const project=await (await expect('/api/projects',{method:'POST',token:owner.token,json:{name:'Disposable MIDI & audio smoke'}},201)).json();pid=project.id;const path='/api/projects/'+encodeURIComponent(pid);

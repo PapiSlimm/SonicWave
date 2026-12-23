@@ -17,6 +17,8 @@ const RAW = z.object({
 
   // Cloud Run / most PaaS inject PORT. Never hardcode it.
   PORT: z.coerce.number().int().positive().default(8080),
+  RENDER_GLOBAL_CONCURRENCY:z.coerce.number().int().min(1).max(8).default(2),
+  RENDER_TIMEOUT_MS:z.coerce.number().int().min(60000).max(1800000).default(900000),
 
   // In production these are REQUIRED. In dev/test they may be absent.
   DATABASE_URL: z.string().url().optional(),
@@ -50,6 +52,8 @@ export interface AppConfig {
   nodeEnv: "development" | "production" | "test";
   isProduction: boolean;
   port: number;
+  renderGlobalConcurrency:number;
+  renderTimeoutMs:number;
   databaseUrl?: string;
   redisUrl?: string;
   stripeSecretKey?: string;
@@ -104,6 +108,8 @@ export function loadConfig(env: Record<string, string | undefined>): AppConfig {
     nodeEnv: e.NODE_ENV,
     isProduction: e.NODE_ENV === "production",
     port: e.PORT,
+    renderGlobalConcurrency:e.RENDER_GLOBAL_CONCURRENCY,
+    renderTimeoutMs:e.RENDER_TIMEOUT_MS,
     databaseUrl: e.DATABASE_URL,
     redisUrl: e.REDIS_URL,
     jwtSecret: e.JWT_SECRET,

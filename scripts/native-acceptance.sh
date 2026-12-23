@@ -29,12 +29,13 @@ else: raise SystemExit("No free acceptance ports")
 PY
 )
 pgport=$portbase; rport=$((portbase+1)); sport=$((portbase+2)); aport=$((portbase+3))
+pgdata="$data/pg"
 cleanup(){
  local rc=$?; set +e
  [[ -z "${app_pid:-}" ]] || { kill "$app_pid" 2>/dev/null; wait "$app_pid" 2>/dev/null; }
  [[ -z "${s3_pid:-}" ]] || { kill "$s3_pid" 2>/dev/null; wait "$s3_pid" 2>/dev/null; }
  [[ -z "${redis_pid:-}" ]] || { kill "$redis_pid" 2>/dev/null; wait "$redis_pid" 2>/dev/null; }
- "$pg/pg_ctl" -D "$data/pg" -m fast stop >/dev/null 2>&1
+ "$pg/pg_ctl" -D "$pgdata" -m fast stop >/dev/null 2>&1
  if [[ "$rc" != 0 && -f "$data/app.log" ]]; then tail -25 "$data/app.log" >&2; fi
  rm -rf "$data"
  echo "Disposable native acceptance stack removed (exit $rc)"
@@ -47,19 +48,59 @@ trap 'exit 143' TERM
 "$redis" --bind 127.0.0.1 --port "$rport" --dir "$data" --save "" --appendonly no >"$data/redis.log" 2>&1 & redis_pid=$!
 mkdir "$data/s3"
 "$s3" -d "$data/s3" -a 127.0.0.1 -p "$sport" --configure-bucket sonicwave-acceptance >"$data/s3.log" 2>&1 & s3_pid=$!
-# Override inherited cloud configuration; no AI/billing provider calls.
-unset STRIPE_SECRET_KEY STRIPE_WEBHOOK_SECRET MINIMAX_API_KEY STORAGE_PUBLIC_URL
+# Override inherited cloud configuration; local signed billing fixtures only.
+unset MINIMAX_API_KEY STORAGE_PUBLIC_URL
+export STRIPE_SECRET_KEY=sk_test_disposable_fixture STRIPE_WEBHOOK_SECRET=whsec_disposable_fixture_not_live STRIPE_PRICE_SW_STARTER_MONTHLY=price_disposable_starter
 export ECOSYSTEM_INBOX_FILE="$data/ecosystem-inbox.jsonl" TRUST_PROXY_HOPS=0
+export RENDER_GLOBAL_CONCURRENCY=2 RENDER_TIMEOUT_MS=900000
 export NODE_ENV=production PORT="$aport" SONICWAVE_BIND_LOOPBACK=1 DATABASE_URL="postgres://sonicwave@127.0.0.1:$pgport/postgres" DATABASE_SSL_MODE=disable REDIS_URL="redis://127.0.0.1:$rport"
 export JWT_SECRET=disposable-local-acceptance-never-production CORS_ORIGINS="https://sonicwave-acceptance.example.test" STORAGE_BUCKET=sonicwave-acceptance AWS_REGION=us-east-1 AWS_ACCESS_KEY_ID=S3RVER AWS_SECRET_ACCESS_KEY=S3RVER AWS_ENDPOINT_URL="http://127.0.0.1:$sport"
 # Test-emulator compatibility only. Does not alter deployed storage policy.
 export AWS_REQUEST_CHECKSUM_CALCULATION=WHEN_REQUIRED AWS_RESPONSE_CHECKSUM_VALIDATION=WHEN_REQUIRED
-node dist/server.cjs >"$data/app.log" 2>&1 & app_pid=$!
-for i in $(seq 1 60); do
- if curl -fsS "http://127.0.0.1:$aport/health/ready" >/dev/null 2>&1; then break; fi
- kill -0 "$app_pid" 2>/dev/null || exit 1
- sleep 1
-done
-curl -fsS "http://127.0.0.1:$aport/health/ready"; echo
-SONICWAVE_CLOUD_TEST_URL="http://127.0.0.1:$aport" npm run test:cloud-smoke
+start_app(){
+ node dist/server.cjs >"$data/app.log" 2>&1 & app_pid=$!
+ for i in $(seq 1 60); do
+  if curl -fsS "http://127.0.0.1:$aport/health/ready" >/dev/null 2>&1; then break;fi
+  kill -0 "$app_pid" 2>/dev/null || exit 1
+  sleep 1
+ done
+ curl -fsS "http://127.0.0.1:$aport/health/ready"; echo
+}
+stop_app(){ kill "$app_pid";wait "$app_pid";app_pid=""; }
+start_app
+export SONICWAVE_CLOUD_TEST_URL="http://127.0.0.1:$aport"
+npm run test:cloud-smoke
 NODE_ENV=test SONICWAVE_INTEGRATION_DATABASE_URL="$DATABASE_URL" SONICWAVE_INTEGRATION_REDIS_URL="$REDIS_URL" SONICWAVE_INTEGRATION_REDIS_CONFIRM=disposable npm test
+
+# Full recovery drill. No real provider or existing database is touched.
+export SONICWAVE_RECOVERY_CONFIRM=native-disposable SONICWAVE_RECOVERY_DIR="$data/recovery"
+npm run test:reliability -- seed
+npm run test:reliability -- snapshot
+# Confirm an actual storage outage changes readiness without killing liveness.
+kill "$s3_pid";wait "$s3_pid" || true;s3_pid=""
+sleep 2
+node --input-type=module - <<'JS'
+import assert from 'node:assert/strict';
+const base=process.env.SONICWAVE_CLOUD_TEST_URL;
+const ready=await fetch(base+'/health/ready',{signal:AbortSignal.timeout(6000)});assert.equal(ready.status,503);const body=await ready.json();assert.equal(body.checks.storage,'fail');
+const live=await fetch(base+'/health/live');assert.equal(live.status,200);
+console.log('PASS: actual S3 emulator outage flips readiness to 503; liveness remains 200');
+JS
+# Quiesce app, stop PostgreSQL before copying its physical data. This verifies
+# same-version cold recovery, not an online managed-provider/PITR backup.
+stop_app
+"$pg/pg_ctl" -D "$pgdata" -m fast stop >/dev/null
+cp -a "$pgdata" "$data/pg-restored"
+pgdata="$data/pg-restored"
+"$pg/pg_ctl" -D "$pgdata" -l "$data/pg-restored.log" -o "-h 127.0.0.1 -p $pgport -c unix_socket_directories=" start >/dev/null
+# Replace Redis with a clean test instance; no queued/completed Redis records.
+kill "$redis_pid";wait "$redis_pid" || true;redis_pid=""
+mkdir "$data/redis-restored"
+"$redis" --bind 127.0.0.1 --port "$rport" --dir "$data/redis-restored" --save "" --appendonly no >"$data/redis-restored.log" 2>&1 & redis_pid=$!
+mkdir "$data/s3-restored"
+export STORAGE_BUCKET=sonicwave-acceptance-restored
+"$s3" -d "$data/s3-restored" -a 127.0.0.1 -p "$sport" --configure-bucket "$STORAGE_BUCKET" >"$data/s3-restored.log" 2>&1 & s3_pid=$!
+sleep 1
+npm run test:reliability -- restore-storage
+start_app
+npm run test:reliability -- verify

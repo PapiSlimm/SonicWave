@@ -30,6 +30,8 @@ const storage: any = {
     return Readable.from([b]);
   },
   delete: async (key: string) => { objects.delete(key); },
+  exists: async (key: string) => objects.has(key),
+  presignGet: async (key: string) => `${publicBase}/__render/${key}`,
 };
 
 const mod: any = await import("embedded-postgres");
@@ -39,6 +41,7 @@ await pg.initialise(); await pg.start(); await pg.createDatabase("sw");
 
 const { createDb, makeProjectAuthz } = await import("../../src/db/pg.ts");
 const { runMigrations } = await import("../../src/db/migrate.ts");
+const { saveRenderReceipt } = await import("../../src/db/renderReceipts.ts");
 const { createRoutes } = await import("../../src/http/routes.ts");
 const { createAuthRoutes } = await import("../../src/auth/authRoutes.ts");
 const { makeJwtVerify } = await import("../../src/middleware/auth.ts");
@@ -65,6 +68,7 @@ const audioQueue: any = {
     const fsp = await import("node:fs/promises");
     runRender(data.projectId, id, {
       onProgress: (p: number) => { job.progress = p; },
+      persistResult: (pid: string, uid: string, id2: string, v: number | undefined, r: any) => saveRenderReceipt(db, pid, uid, id2, v, r),
       loadProjectMix: async (pid: string, v?: number) => {
         const { rows } = await db.query("SELECT state, version FROM project_states WHERE project_id = $1", [pid]);
         if (v !== undefined && Number(rows[0].version) !== v) throw new Error("project_version_changed");
@@ -78,7 +82,7 @@ const audioQueue: any = {
         },
         upload: async (local: string, key: string) => { objects.set(key, await fsp.readFile(local)); return `${publicBase}/__render/${key}`; },
       },
-    } as any, data.expectedVersion).then((r) => { job.state = "completed"; job.returnvalue = r; job.progress = 100; })
+    } as any, data.expectedVersion, data.uid).then((r) => { job.state = "completed"; job.returnvalue = r; job.progress = 100; })
       .catch((e) => { job.state = "failed"; job.failedReason = String(e?.message ?? e); console.error("[render failed]", e); });
     return job;
   },

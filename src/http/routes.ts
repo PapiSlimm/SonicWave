@@ -35,6 +35,9 @@ import {
   withTransaction,
 } from "../db/pg.js";
 import type { S3Storage } from "../storage/s3.js";
+import { findRenderReceipt } from "../db/renderReceipts.ts";
+import { renderDeduplicationId } from "../audio/renderReliability.ts";
+import { canUseProject } from "../db/projectAccess.ts";
 import type { Queue } from "bullmq";
 import type { VerifyTokenFn } from "../middleware/auth.js";
 import { makeAuthMiddleware } from "../middleware/auth.js";
@@ -130,17 +133,7 @@ export function createRoutes(deps: RouteDeps): Router {
 
   const r: Router = Router();
 
-  // ── Health ──────────────────────────────────────────────────────────────────
-
-  r.get("/health/live",  (_req, res) => res.json({ alive: true }));
-  r.get("/health/ready", async (_req, res) => {
-    try {
-      await db.query("SELECT 1");
-      res.json({ ready: true, checks: { database: "ok" } });
-    } catch {
-      res.status(503).json({ ready: false, checks: { database: "error" } });
-    }
-  });
+  // Health endpoints are owned exclusively by the server bootstrap (single authoritative /health/ready).
 
   // ── Projects ────────────────────────────────────────────────────────────────
 
@@ -550,7 +543,9 @@ export function createRoutes(deps: RouteDeps): Router {
       if (expectedVersion !== undefined && expectedVersion !== version)
         return res.status(409).json({ error: "version_conflict" });
 
-      const job = await audioQueue.add("render", { projectId, uid, format, quality, expectedVersion: version });
+      // Random UUID job ids (no Redis counter dependency); identical active requests share one job.
+      const job = await audioQueue.add("render", { projectId, uid, format, quality, expectedVersion: version },
+        { jobId: uuidv4(), deduplication: { id: renderDeduplicationId(uid, projectId, version, String(format), String(quality)) } });
       res.status(202).json({ jobId: job.id });
     } catch (err: any) {
       logger.error({ err }, "POST /api/jobs/render failed");
@@ -562,19 +557,47 @@ export function createRoutes(deps: RouteDeps): Router {
   r.get("/api/jobs/:jobId", authenticate, async (req: Request, res: Response) => {
     try {
       const uid = req.user!.uid;
-      const job = await audioQueue.getJob(req.params["jobId"] as string);
-      if (!job) return res.status(404).json({ error: "not_found" });
-      if (job.data?.uid !== uid) return res.status(403).json({ error: "forbidden" });
+      res.setHeader("Cache-Control", "private, no-store");
+      const id = String(req.params["jobId"]);
+      const job = await audioQueue.getJob(id);
+      if (!job) {
+        // A completed receipt remains readable after queue retention or Redis replacement.
+        const receipt = await findRenderReceipt(db, id);
+        if (!receipt) return res.status(404).json({ error: "not_found" });
+        if (receipt.user_id !== uid || !await canUseProject(db, receipt.project_id, uid)) return res.status(403).json({ error: "forbidden" });
+        if (!await storage.exists(receipt.output_key)) return res.status(410).json({ error: "render_artifact_unavailable" });
+        return res.json({
+          jobId: id, state: "completed", progress: 100, recovered: true,
+          result: { key: receipt.output_key, bytes: Number(receipt.bytes), quality: receipt.quality, url: await storage.presignGet(receipt.output_key) },
+        });
+      }
+      if (job.data?.uid !== uid || !await canUseProject(db, job.data.projectId, uid)) return res.status(403).json({ error: "forbidden" });
+      const state = await job.getState();
       res.json({
         jobId:    job.id,
-        state:    await job.getState(),
+        state,
         progress: job.progress,
-        result:   job.returnvalue,
+        result:   state === "completed" && job.returnvalue?.key
+          ? { ...job.returnvalue, url: await storage.presignGet(job.returnvalue.key) } : null,
       });
     } catch (err: any) {
       logger.error({ err }, "GET /api/jobs/:jobId failed");
       res.status(500).json({ error: "internal_error" });
     }
+  });
+
+  // Completed render history (the requester's own, latest 50) stays discoverable after Redis retention.
+  r.get("/api/projects/:id/renders", authenticate, async (req: Request, res: Response) => {
+    try {
+      const pid = String(req.params["id"]), uid = req.user!.uid;
+      if (!await canUseProject(db, pid, uid)) return res.status(403).json({ error: "forbidden" });
+      const { rows } = await db.query<{ id: string; project_version: number | null; bytes: string; quality: unknown; updated_at: string }>(
+        `SELECT id, project_version, bytes, quality, updated_at FROM render_jobs
+          WHERE project_id = $1 AND user_id = $2 AND status = 'completed' AND output_key IS NOT NULL
+          ORDER BY updated_at DESC, id DESC LIMIT 50`, [pid, uid]);
+      res.setHeader("Cache-Control", "private, no-store");
+      return res.json(rows.map((row) => ({ jobId: row.id, version: row.project_version, bytes: Number(row.bytes), quality: row.quality, completedAt: row.updated_at })));
+    } catch { return res.status(503).json({ error: "render_history_unavailable" }); }
   });
 
   r.post("/api/jobs/ai", authenticate, async (req: Request, res: Response) => {

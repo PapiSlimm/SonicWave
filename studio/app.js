@@ -414,7 +414,15 @@ function exportDialog(){
  if(session.mode==='cloud'){const cloud=btn('Queue cloud render',async()=>{cloud.disabled=true;try{if(dirty&&!await saveProject())throw Error('Save the project before rendering');const r=await api.render(session.id,session.version);status.textContent='Queued job '+r.jobId;const progress=el('progress','dialog-progress');progress.max=100;progress.value=0;content.append(progress);
  for(let i=0;i<100&&dialog.open;i++){await new Promise(resolve=>setTimeout(resolve,3000));const job=await api.job(r.jobId);progress.value=typeof job.progress==='number'?job.progress:0;status.textContent='Cloud render: '+job.state+' ('+progress.value+'%)';if(job.state==='failed')throw Error('Cloud render failed');if(job.state==='completed'&&job.result?.url){const a=el('a','button primary','Download rendered WAV');a.href=job.result.url;a.target='_blank';a.rel='noopener noreferrer';content.append(a);results.replaceChildren(qualityPanel(job.result.quality));status.textContent='Cloud WAV ready';return;}}
  status.textContent='Render continues on the server; job ID: '+r.jobId;
- }catch(e){status.textContent=errorText(e);}finally{cloud.disabled=false;}},'button');content.append(cloud);}
+ }catch(e){status.textContent=errorText(e);}finally{cloud.disabled=false;}},'button');
+ const historyBox=el('div','render-history'),recent=btn('Recent cloud renders',async()=>{recent.disabled=true;historyBox.replaceChildren(el('p','dialog-note','Loading completed renders…'));try{
+  const rows=await api.renderHistory(session.id);historyBox.replaceChildren(el('h3','quality-heading','Completed renders'));
+  if(!rows.length){historyBox.append(el('p','dialog-note','No completed cloud renders for your account in this project.'));return;}
+  for(const row of rows){const card=el('div','project-card'),summary=el('div');const date=new Date(row.completedAt);summary.append(el('strong','','Version '+(row.version??'—')+' · '+(row.bytes/1048576).toFixed(2)+' MB'),el('small','',Number.isFinite(date.getTime())?date.toLocaleString():'Saved render'));const open=btn('Get WAV link',async()=>{open.disabled=true;try{
+   const job=await api.job(row.jobId);if(job.state!=='completed'||!job.result?.url)throw Error('Render unavailable');const link=el('a','button primary','Download WAV');link.href=job.result.url;link.target='_blank';link.rel='noopener noreferrer';open.replaceWith(link);results.replaceChildren(qualityPanel(job.result.quality));status.textContent='Cloud WAV ready';
+  }catch(e){status.textContent=errorText(e);open.disabled=false;}},'button compact');card.append(summary,open);historyBox.append(card);}
+ }catch(e){historyBox.replaceChildren(el('p','dialog-error',errorText(e)));}finally{recent.disabled=false;}},'button');
+ const cloudActions=el('div','dialog-actions');cloudActions.append(cloud,recent);content.append(cloudActions,historyBox);}
 }
 function aiDialog(){
  if(session.mode!=='cloud'){showDialog('AI Music',el('p','dialog-note','AI generation requires a cloud project, configured MiniMax service and an eligible subscription. Sign in and open or create a cloud project.'),btn(api.user?'Open projects':'Sign in',api.user?openProjectsDialog:accountDialog,'button primary'));return;}

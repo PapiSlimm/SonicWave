@@ -19,12 +19,13 @@ export function parseQualitySummary(log:string):RenderQuality {
   truePeakDbtp:read(/True peak:\s*Peak:\s*(-?(?:\d+(?:\.\d+)?|inf))\s+dBFS/i)};
 }
 /** Scan the final encoded local stereo WAV; do not normalize or modify it. */
-export function analyzeRenderedWav(ffmpeg:string,path:string):Promise<RenderQuality>{
+export function analyzeRenderedWav(ffmpeg:string,path:string,signal?:AbortSignal):Promise<RenderQuality>{
+ signal?.throwIfAborted();
  return new Promise((resolve,reject)=>{
   const child=spawn(ffmpeg,["-hide_banner","-nostats","-protocol_whitelist","file,pipe","-f","wav","-i",path,"-af","ebur128=peak=sample+true:framelog=verbose","-f","null","-"],{stdio:["ignore","ignore","pipe"]});
-  let log="";const timer=setTimeout(()=>child.kill("SIGKILL"),120000);
+  let log="";const abort=()=>child.kill("SIGKILL");const timer=setTimeout(abort,120000);signal?.addEventListener("abort",abort,{once:true});if(signal?.aborted)abort();const cleanup=()=>{clearTimeout(timer);signal?.removeEventListener("abort",abort);};
   child.stderr.on("data",d=>{log=(log+d.toString()).slice(-16000);});
-  child.once("error",err=>{clearTimeout(timer);reject(err);});
-  child.once("close",code=>{clearTimeout(timer);if(code!==0){reject(Error("FFmpeg master analysis failed"));return;}try{resolve(parseQualitySummary(log));}catch(e){reject(e);}});
+  child.once("error",err=>{cleanup();reject(signal?.aborted?signal.reason:err);});
+  child.once("close",code=>{cleanup();if(signal?.aborted){reject(signal.reason);return;}if(code!==0){reject(Error("FFmpeg master analysis failed"));return;}try{resolve(parseQualitySummary(log));}catch(e){reject(e);}});
  });
 }

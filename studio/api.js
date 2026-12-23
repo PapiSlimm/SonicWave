@@ -20,5 +20,6 @@ export class Api{
  grant(id,email){return this.request('/api/projects/'+encodeURIComponent(id)+'/collaborators',{method:'POST',json:{email}});}
  revoke(id,uid){return this.request('/api/projects/'+encodeURIComponent(id)+'/collaborators/'+encodeURIComponent(uid),{method:'DELETE'});}
  render(id,expectedVersion){return this.request('/api/jobs/render',{method:'POST',json:{projectId:id,format:'wav',quality:'high',expectedVersion}});}
+ renderHistory(id){return this.request('/api/projects/'+encodeURIComponent(id)+'/renders');}
  job(id){return this.request('/api/jobs/'+encodeURIComponent(id));}
 }

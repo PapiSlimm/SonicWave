@@ -1,6 +1,6 @@
 {
   "name": "sonicwave-prod",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "description": "",
   "main": "index.js",
   "directories": {
@@ -15,6 +15,7 @@
     "check:studio": "node --check studio/app.js && node --check studio/engine.js && node --check studio/model.js && node --check studio/api.js && node --check studio/local.js && node --check studio/synth.js && node --check studio/backup.js && node --check studio/dsp.js && node --check studio/dsp-worklet.js && node --check studio/quality.js && node --check studio/quality-worker.js",
     "e2e:studio": "tsx tests/e2e/studio-harness.ts",
     "test:cloud-smoke": "node scripts/cloud-smoke.mjs",
+    "test:reliability": "node scripts/reliability-smoke.mjs",
     "bench:dsp": "node scripts/bench-dsp.mjs"
   },
   "keywords": [],

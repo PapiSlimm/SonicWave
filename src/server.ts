@@ -17,11 +17,14 @@ import { logger } from "./lib/logger.ts";
 import { loadConfig } from "./config/index.ts";
 import { createDb, makeWebhookStore, makeProjectAuthz, withTransaction } from "./db/pg.ts";
 import { runMigrations } from "./db/migrate.ts";
-import { checkReady, checkLive } from "./http/health.ts";
+import { createReadinessProbe, checkLive } from "./http/health.ts";
 import { createRoutes } from "./http/routes.ts";
 import { initCollaborationGateway } from "./realtime/wsServer.ts";
 import { handleStripeEvent, defaultPlanForPrice } from "./billing/webhookHandler.ts";
 import { createRenderWorker } from "./audio/renderWorker.ts";
+import { RenderFailure } from "./audio/renderReliability.ts";
+import { saveRenderReceipt } from "./db/renderReceipts.ts";
+import { canUseProject } from "./db/projectAccess.ts";
 import { createS3StorageFromEnv } from "./storage/s3.ts";
 import { createFeedIntake } from "./ecosystem/v12-feed-intake.ts";
 import { createMusicGen } from "./ai/musicGen.ts";
@@ -43,6 +46,11 @@ async function main() {
   await runMigrations(db);
   const redis    = new IORedis(config.redisUrl!, { maxRetriesPerRequest: null });
   const subRedis = redis.duplicate();
+  // Job API commands use a bounded connection so an outage fails fast; the worker keeps the unlimited-retry one.
+  const apiRedis = redis.duplicate({ maxRetriesPerRequest: 1, enableOfflineQueue: false, commandTimeout: 2500 } as any);
+  const renderShutdown = new AbortController();
+  let stopping = false;
+  for (const client of [redis, subRedis, apiRedis]) client.on("error", () => logger.warn({ component: "redis" }, "Redis connection error"));
 
   // ── Self-hosted JWT auth (no Firebase/Google) ───────────────────────────────
   const jwtSecret = config.jwtSecret ?? process.env.JWT_SECRET;
@@ -69,6 +77,12 @@ async function main() {
     res.setHeader("Access-Control-Allow-Methods", "POST,OPTIONS");
     res.setHeader("Access-Control-Allow-Headers", "Content-Type");
     if (req.method === "OPTIONS") return res.sendStatus(204);
+    next();
+  });
+
+  // Draining: refuse new work once shutdown starts (probes stay answerable).
+  app.use((req, res, next) => {
+    if (stopping && req.path !== "/health/live" && req.path !== "/health/ready") return res.status(503).json({ error: "service_draining" });
     next();
   });
 
@@ -159,17 +173,14 @@ async function main() {
 
   app.get("/", (_req, res) => res.json({
     service:  "SonicWave API",
-    version:  process.env.npm_package_version ?? "1.0.5",
+    version:  process.env.npm_package_version ?? "1.0.6",
     status:   "ok",
     docs:     "/health/ready",
   }));
 
   // ── Health probes ───────────────────────────────────────────────────────────
   app.get("/health/live",  (_req, res) => { const r = checkLive(); res.status(r.status).json(r.body); });
-  app.get("/health/ready", async (_req, res) => {
-    const r = await checkReady({ pingDb: () => db.ping(), pingRedis: async () => { await redis.ping(); } });
-    res.status(r.status).json(r.body);
-  });
+  // /health/ready is registered after the render worker exists (it reports worker state).
 
   // ── S3-compatible storage ───────────────────────────────────────────────────
   // Reads: STORAGE_BUCKET, AWS_REGION, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY
@@ -177,7 +188,9 @@ async function main() {
   const storage = createS3StorageFromEnv();
 
   // ── All REST routes ─────────────────────────────────────────────────────────
-  const audioQueue = new Queue("audio-processing", { connection: redis, defaultJobOptions: { removeOnComplete: { age: 86400, count: 500 }, removeOnFail: { age: 604800, count: 1000 } } });
+  const audioQueue = new Queue("audio-processing", { connection: apiRedis, defaultJobOptions: { attempts: 3, backoff: { type: "exponential", delay: 2000 }, removeOnComplete: { age: 86400, count: 500 }, removeOnFail: { age: 604800, count: 1000 } } });
+  await audioQueue.waitUntilReady();
+  await audioQueue.setGlobalConcurrency(config.renderGlobalConcurrency);
   const authz      = makeProjectAuthz(db);
 
   // Socket.IO is created further down; routes reach it through this late-bound reference.
@@ -258,11 +271,16 @@ async function main() {
     },
   };
 
-  createRenderWorker(
+  const worker = createRenderWorker(
     (await import("bullmq")).Worker,
     redis,
     {
       storage: storagePort,
+      concurrency: Math.min(2, config.renderGlobalConcurrency),
+      timeoutMs: config.renderTimeoutMs,
+      signal: renderShutdown.signal,
+      authorizePublish: (pid, uid) => canUseProject(db, pid, uid),
+      persistResult: (pid, uid, id, version, result) => saveRenderReceipt(db, pid, uid, id, version, result),
       // L100.1: the mix is built under an ownership policy — every clip must be a
       // member's upload or an AI track of this project's members, else the render fails.
       loadProjectMix: async (pid, expectedVersion) => {
@@ -271,14 +289,46 @@ async function main() {
         );
         // The studio renders the exact saved version it shows; a newer save aborts the job.
         if (expectedVersion !== undefined && rows[0] && Number(rows[0].version) !== expectedVersion)
-          throw new Error("project_version_changed");
+          throw new RenderFailure("render_version_changed");
         const state = rows[0]?.state ?? { tracks: [] };
         const policy = await loadMixPolicy(db, pid, state);
-        if (!policy) throw new Error("project_not_found");
+        if (!policy) throw new RenderFailure("project_not_found");
         return buildProjectMix(state, policy);
       },
     },
   );
+  worker.on("error", () => logger.error({ component: "render_worker" }, "Render worker error"));
+
+  // One authoritative readiness route: PostgreSQL, Redis, object storage (HeadBucket) and the worker.
+  const readiness = createReadinessProbe({
+    pingDb: () => db.ping(),
+    pingRedis: async () => { await apiRedis.ping(); },
+    pingStorage: () => storage.ping(),
+    pingWorker: async () => { if (!worker.isRunning()) throw new Error("worker unavailable"); },
+  });
+  app.get("/health/ready", async (_req, res) => {
+    if (stopping) return res.status(503).json({ ready: false, checks: { draining: "fail" } });
+    const r = await readiness();
+    res.status(r.status).json(r.body);
+  });
+
+  // Graceful stop: refuse new work, stop taking jobs, interrupt after 20 s (job retries), exit within 35 s.
+  const stop = async () => {
+    const abortTimer = setTimeout(() => renderShutdown.abort(new RenderFailure("render_interrupted", true)), 20000);
+    abortTimer.unref();
+    try {
+      await Promise.allSettled([worker.close(), new Promise<void>((resolve) => io.close(() => resolve()))]);
+      await audioQueue.close();
+      await Promise.allSettled([redis.quit(), subRedis.quit(), apiRedis.quit(), db.end()]);
+    } finally { clearTimeout(abortTimer); }
+  };
+  for (const sig of ["SIGTERM", "SIGINT"] as const) process.on(sig, () => {
+    if (stopping) return;
+    stopping = true;
+    const timer = setTimeout(() => { renderShutdown.abort(new RenderFailure("render_interrupted", true)); process.exit(1); }, 35000);
+    timer.unref();
+    stop().then(() => { clearTimeout(timer); process.exit(0); }, () => process.exit(1));
+  });
 
   httpServer.listen(config.port, process.env.SONICWAVE_BIND_LOOPBACK === "1" ? "127.0.0.1" : "0.0.0.0", () => {
     logger.info({ port: config.port, env: config.nodeEnv }, "SonicWave server listening");

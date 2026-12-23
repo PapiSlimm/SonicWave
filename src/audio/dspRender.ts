@@ -16,7 +16,7 @@ async function readBlock(file:FileHandle,buf:Buffer,bytes:number,pos:number){
 async function writeBlock(file:FileHandle,buf:Buffer,bytes:number,pos:number){
   let used=0;while(used<bytes){const r=await file.write(buf,used,bytes-used,pos+used);if(!r.bytesWritten)throw Error("PCM write failed");used+=r.bytesWritten;}
 }
-export async function renderDSP(mix:ProjectMix,workDir:string,outPath:string,run:(args:string[])=>Promise<void>,progress?:(pct:number)=>void|Promise<void>){
+export async function renderDSP(mix:ProjectMix,workDir:string,outPath:string,run:(args:string[])=>Promise<void>,progress?:(pct:number)=>void|Promise<void>,signal?:AbortSignal){
  const rate=mix.sampleRate??48000,tracks=activeDSPTracks(mix),clips=tracks.flatMap(t=>t.clips);
  if(clips.some(c=>c.durationSec===undefined))throw Error("DSP requires explicit clip durations; open and save the project");
  const end=clips.reduce((n,c)=>Math.max(n,c.startTime+(c.durationSec??0)),0);
@@ -28,6 +28,7 @@ export async function renderDSP(mix:ProjectMix,workDir:string,outPath:string,run
  try{
   await sum.truncate(maxBytes);
   for(const [index,t] of tracks.entries()){
+   signal?.throwIfAborted();
    const stemPath=join(workDir,"dsp-track-"+index+".f32le");
    const trackEnd=t.clips.reduce((n,c)=>Math.max(n,c.startTime+(c.durationSec??0)),0);
    await run(buildDryStemArgs(t,rate,trackEnd,stemPath).args);
@@ -36,6 +37,7 @@ export async function renderDSP(mix:ProjectMix,workDir:string,outPath:string,run
    try{
     const dsp=new StereoDSP({sampleRate:rate,effects:t.effects,automation:t.automation,gainDb:t.gainDb??0,pan:t.pan??0});
     for(let frame=0;frame<frames;frame+=BLOCK){
+     signal?.throwIfAborted();
      const count=Math.min(BLOCK,frames-frame),bytes=count*FRAME_BYTES,pos=frame*FRAME_BYTES;
      await readBlock(stem,dry,bytes,pos);await readBlock(sum,acc,bytes,pos);
      for(let i=0;i<count;i++){left[i]=dry.readFloatLE(i*8);right[i]=dry.readFloatLE(i*8+4);}
@@ -48,6 +50,7 @@ export async function renderDSP(mix:ProjectMix,workDir:string,outPath:string,run
   }
   const master=new StereoDSP({sampleRate:rate,effects:mix.masterEffects,automation:mix.masterAutomation,gainDb:mix.masterGainDb??0,master:true});
   for(let frame=0;frame<frames;frame+=BLOCK){
+     signal?.throwIfAborted();
    const count=Math.min(BLOCK,frames-frame),bytes=count*FRAME_BYTES,pos=frame*FRAME_BYTES;await readBlock(sum,acc,bytes,pos);
    for(let i=0;i<count;i++){left[i]=acc.readFloatLE(i*8);right[i]=acc.readFloatLE(i*8+4);}
    master.process(left,right,outL,outR,count);
@@ -55,5 +58,5 @@ export async function renderDSP(mix:ProjectMix,workDir:string,outPath:string,run
    await writeBlock(sum,acc,bytes,pos);
   }
  }finally{await sum.close();}
- await run(["-f","f32le","-ar",String(rate),"-ac","2","-i",sumPath,"-c:a","pcm_s24le","-y",outPath]);
+ signal?.throwIfAborted();await run(["-f","f32le","-ar",String(rate),"-ac","2","-i",sumPath,"-c:a","pcm_s24le","-y",outPath]);
 }

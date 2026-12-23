@@ -20,6 +20,7 @@ import {
   GetObjectCommand,
   DeleteObjectCommand,
   HeadObjectCommand,
+  HeadBucketCommand,
 } from "@aws-sdk/client-s3";
 import { Upload } from "@aws-sdk/lib-storage";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
@@ -28,6 +29,7 @@ import { promises as fs } from "node:fs";
 import { pipeline } from "node:stream/promises";
 import { Readable, PassThrough, Transform, type Writable } from "node:stream";
 import os from "node:os";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import type { StoragePort } from "../audio/renderWorker.js";
 
@@ -97,21 +99,24 @@ export class S3Storage implements StoragePort {
    *   - An https URL:   "https://bucket.s3.us-east-1.amazonaws.com/uploads/abc.wav"
    *     (the key is extracted automatically)
    */
-  async fetchToLocal(src: string): Promise<string> {
+  async fetchToLocal(src: string, workDir?: string, signal?: AbortSignal): Promise<string> {
+    signal?.throwIfAborted();
     const key = extractKey(src, this.cfg);
-    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "sw-fetch-"));
-    const localPath = path.join(tmpDir, path.basename(key));
+    // Inside a render, fetches share the job's work dir (removed with it). Unique names: two keys may share a basename.
+    const tmpDir = workDir ?? await fs.mkdtemp(path.join(os.tmpdir(), "sw-fetch-"));
+    const localPath = path.join(tmpDir, `${randomUUID()}-${path.basename(key)}`);
 
     try {
-      const resp = await this.client.send(new GetObjectCommand({ Bucket: this.cfg.bucket, Key: key }));
+      const resp = await this.client.send(new GetObjectCommand({ Bucket: this.cfg.bucket, Key: key }), { abortSignal: signal });
       if (!resp.Body) throw new Error("S3 GetObject returned empty body");
       const body = resp.Body as Readable;
       const maxBytes=100*1024**2;
       if((resp.ContentLength??0)>maxBytes){body.destroy();throw Error("Render source exceeds 100 MB limit");}
-      await pipeline(body,limitAudioBytes(maxBytes),createWriteStream(localPath));
+      await pipeline(body,limitAudioBytes(maxBytes),createWriteStream(localPath),{signal});
       return localPath;
     } catch(error) {
-      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {}); // never leave a partial source behind
+      await fs.rm(localPath, { force: true }).catch(() => {}); // never leave a partial source behind
+      if (!workDir) await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
       throw error;
     }
   }
@@ -129,7 +134,8 @@ export class S3Storage implements StoragePort {
     return body;
   }
 
-  async upload(localPath: string, key: string): Promise<string> {
+  async upload(localPath: string, key: string, signal?: AbortSignal): Promise<string> {
+    signal?.throwIfAborted();
     const fileStream = createReadStream(localPath);
 
     const upload = new Upload({
@@ -144,8 +150,10 @@ export class S3Storage implements StoragePort {
       partSize: 8 * 1024 * 1024, // 8 MB parts
     });
 
-    await upload.done();
-    return this.getObjectUrl(key);
+    const abort=()=>{fileStream.destroy();void upload.abort().catch(()=>{});};
+    signal?.addEventListener("abort",abort,{once:true});if(signal?.aborted)abort();
+    try{await upload.done();signal?.throwIfAborted();return this.getObjectUrl(key);}
+    finally{signal?.removeEventListener("abort",abort);fileStream.destroy();}
   }
 
   /**
@@ -178,6 +186,9 @@ export class S3Storage implements StoragePort {
     return { stream: pass, done };
   }
 
+  /** Bounded readiness check; requires HeadBucket access. */
+  async ping():Promise<void>{await this.client.send(new HeadBucketCommand({Bucket:this.cfg.bucket}),{abortSignal:AbortSignal.timeout(2000)});}
+
   /**
    * Delete a single object. Silently swallows NoSuchKey.
    */
@@ -193,7 +204,7 @@ export class S3Storage implements StoragePort {
   async exists(key: string): Promise<boolean> {
     try {
       await this.client.send(
-        new HeadObjectCommand({ Bucket: this.cfg.bucket, Key: key }),
+        new HeadObjectCommand({ Bucket: this.cfg.bucket, Key: key }),{abortSignal:AbortSignal.timeout(5000)},
       );
       return true;
     } catch (e: any) {

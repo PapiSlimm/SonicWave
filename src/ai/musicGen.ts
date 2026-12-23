@@ -40,10 +40,30 @@ export interface MusicGenDeps {
   withTx: WithTx;
   /** Called after a generated track is appended to a project's timeline. */
   onProjectChanged?: (projectId: string) => void;
+  /** Explicit injection for local provider contract tests; deployment uses global fetch. */
+  providerFetch?: typeof fetch;
+  providerApiKey?: string;
 }
 
 const MAX_STYLE = 2000;
 const MAX_LYRICS = 5000;
+const MAX_PROVIDER_RESPONSE = 42 * 1024 * 1024;
+/** Bound the HTTP response before JSON parsing, including chunked responses. */
+export async function readProviderJson(resp: Awaited<ReturnType<typeof fetch>>, maxBytes = MAX_PROVIDER_RESPONSE): Promise<unknown> {
+  const announced = Number(resp.headers.get("content-length") || 0);
+  if (announced > maxBytes) { await resp.body?.cancel().catch(() => {}); throw new Error("Provider response too large"); }
+  if (!resp.body) throw new Error("Provider response missing body");
+  const reader = resp.body.getReader();
+  const chunks: Uint8Array[] = []; let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) { total += value.length; if (total > maxBytes) { await reader.cancel().catch(() => {}); throw new Error("Provider response too large"); } chunks.push(value); }
+    }
+  } finally { reader.releaseLock(); }
+  return JSON.parse(Buffer.concat(chunks, total).toString("utf8"));
+}
 
 export function createMusicGen(deps: MusicGenDeps): Router {
   const r = Router();
@@ -64,7 +84,7 @@ export function createMusicGen(deps: MusicGenDeps): Router {
     if (!style || typeof style !== "string") return res.status(400).json({ error: "style_required" });
     if (!instrumental && (!lyrics || typeof lyrics !== "string")) return res.status(400).json({ error: "lyrics_required_or_instrumental" });
 
-    const apiKey = process.env.MINIMAX_API_KEY;
+    const apiKey = deps.providerApiKey??process.env.MINIMAX_API_KEY;
     if (!apiKey || apiKey === "PENDING") return res.status(503).json({ error: "not_configured", message: "AI track generation is not configured yet (MINIMAX_API_KEY missing)" });
 
     if (projectId !== undefined && projectId !== null && typeof projectId !== "string") {
@@ -121,26 +141,29 @@ export function createMusicGen(deps: MusicGenDeps): Router {
     const t = setTimeout(() => ctl.abort(), 8 * 60 * 1000);
     let mm: any;
     try {
-      const resp = await fetch("https://api.minimax.io/v1/music_generation", {
+      const resp = await (deps.providerFetch ?? fetch)("https://api.minimax.io/v1/music_generation", {
         method: "POST",
         headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
         body: JSON.stringify(body),
         signal: ctl.signal,
       });
-      mm = await resp.json();
+      mm = await readProviderJson(resp);
     } catch (e: any) {
       deps.logger.error({ err: e?.message }, "minimax call failed");
       return fail(502, { error: "generation_failed", message: e?.message || "network error" });
     } finally { clearTimeout(t); }
 
-    if (mm?.base_resp?.status_code !== 0 || !mm?.data?.audio) {
+    if (mm?.base_resp?.status_code !== 0 || typeof mm?.data?.audio !== "string" ||
+        mm.data.audio.length === 0 || mm.data.audio.length > 40 * 1024 * 1024 ||
+        mm.data.audio.length % 2 !== 0 || !/^[0-9a-f]+$/i.test(mm.data.audio)) {
       return fail(502, { error: "generation_refused", message: mm?.base_resp?.status_msg || "no audio returned" });
     }
 
     const bytes = Buffer.from(mm.data.audio, "hex");
     const id = randomUUID();
     const title = (String(instrumental ? style : (String(lyrics || "").split("\n").find(l => l.trim() && !l.trim().startsWith("[")) || style)).slice(0, 80).trim()) || "AI Track";
-    const durationMs = mm?.extra_info?.music_duration ?? null;
+    const rawDuration=mm?.extra_info?.music_duration;
+    const durationMs=Number.isSafeInteger(rawDuration)&&rawDuration>=10&&rawDuration<=3600000?rawDuration:null;
 
     try {
       await deps.db.query(
@@ -186,7 +209,7 @@ export function createMusicGen(deps: MusicGenDeps): Router {
             volume: 1,
             gainDb: 0,
             muted: false,
-            clips: [{ id: `clip_${id}`, src: audioUrl, startTime: 0, startMs: 0, offsetMs: 0, durationMs }],
+            clips: [{ id: `clip_${id}`, src: audioUrl, startTime: 0, startMs: 0, offsetMs: 0, durationMs, ...(durationMs !== null ? { durationSec: durationMs / 1000 } : {}) }],
           });
           const upd = await deps.db.query(
             `UPDATE project_states SET state = $1::jsonb, version = version + 1, updated_at = now()
