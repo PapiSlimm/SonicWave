@@ -1,5 +1,6 @@
 import {Api} from './api.js';
 import {AudioEngine,wavBytes} from './engine.js';
+import {runDeviceDiagnostic} from './audio-diagnostic-session.js';
 import {INSTRUMENTS,MIDI_SOURCE,validatePattern,patternDuration,patternWork,midiBuffer} from './synth.js';
 import {createBackup,readBackup} from './backup.js';
 import {defaultEffects,validateEffects,validateAutomation,usesDSP,assertDSPBudget,activeDSPTracks,LANES,automationValue,setAutomationPoint} from './dsp.js';
@@ -376,6 +377,7 @@ async function restoreFile(file){
  });
 }
 async function audioSetup(){
+ if(recording||recordPending||busy||engine.rendering){message('Finish the current audio operation first',true);return;}
  const section=el('div','form-grid'),info=el('p','dialog-note'),ctx=engine.context();
  const device=el('select'),defaultOpt=el('option','','System default microphone');defaultOpt.value='';device.append(defaultOpt);
  const label=el('label','','Input device');label.append(device);section.append(label);
@@ -384,8 +386,40 @@ async function audioSetup(){
  device.onchange=()=>audioSettings.deviceId=device.value;
  const comp=el('input');comp.type='number';comp.min=-500;comp.max=500;comp.step=5;comp.value=audioSettings.compensation;comp.setAttribute('aria-label','Recording compensation (ms)');const cl=el('label','','Recording compensation (ms)');cl.append(comp);section.append(cl);comp.onchange=()=>{audioSettings.compensation=clamp(Number(comp.value)||0,-500,500);comp.value=audioSettings.compensation;};
  const check=el('input');check.type='checkbox';check.checked=audioSettings.overdub;check.onchange=()=>audioSettings.overdub=check.checked;const checkLabel=el('label','dialog-check');checkLabel.append(check,el('span','','Play arrangement while recording (overdub)'));section.append(checkLabel);
- const rate=ctx.sampleRate,base=Math.round((ctx.baseLatency||0)*1000),output=Number.isFinite(ctx.outputLatency)?Math.round(ctx.outputLatency*1000)+' ms':'not reported';info.textContent='Audio context '+rate+' Hz · reported base latency '+base+' ms · output latency '+output+'. Positive compensation moves a recorded clip earlier; calibrate by listening to a test take. Use headphones; input is not monitored.';
- showDialog('Audio setup',info,section,el('p','dialog-note','Device labels may be unavailable until microphone permission is granted. These are session-only settings, not measured end-to-end latency.'),btn('Done',()=>dialog.close(),'button primary'));
+ const ms=v=>Number.isFinite(v)&&v>=0?Math.round(v*1000)+' ms':'not reported';
+ info.textContent='Audio context '+ctx.sampleRate+' Hz · reported base latency '+ms(ctx.baseLatency)+' · output latency '+ms(ctx.outputLatency)+'. Positive compensation moves a recorded clip earlier; verify timing with a test take. Input is not monitored.';
+ const diagnostic=el('section','audio-diagnostic-panel');diagnostic.setAttribute('aria-label','Audio device diagnostics');
+ const path=el('select');for(const [value,text] of [['interface-loopback','Audio interface loopback'],['acoustic-path','Speaker-to-microphone path']]){const option=el('option','',text);option.value=value;path.append(option);}
+ path.setAttribute('aria-label','Diagnostic measurement path');
+ const pathLabel=el('label','','Measurement path');pathLabel.append(path);
+ const consent=el('input');consent.type='checkbox';const consentLabel=el('label','dialog-check');consentLabel.append(consent,el('span','','I prepared the selected path and set playback volume low.'));
+ const resultSlot=el('div','audio-diagnostic-result'),status=el('p','dialog-note','No test run yet.');status.setAttribute('role','status');status.setAttribute('aria-live','polite');
+ let controller=null;
+ const cancel=btn('Cancel test',()=>controller?.abort(new DOMException('Diagnostic cancelled','AbortError')),'button');cancel.disabled=true;
+ const run=btn('Run loopback test',async()=>{
+  if(!consent.checked||controller||busy||recording||recordPending||engine.rendering)return;
+  const current=new AbortController();controller=current;busy=true;syncStatus();engine.pause();updateTransport();
+  run.disabled=true;cancel.disabled=false;path.disabled=device.disabled=consent.disabled=true;resultSlot.replaceChildren();
+  status.textContent='Preparing local audio test…';
+  try{
+   const result=await runDeviceDiagnostic({deviceId:audioSettings.deviceId,path:path.value,signal:current.signal,onPhase:text=>status.textContent=text});
+   if(current.signal.aborted||!dialog.open)return;
+   status.textContent=result.status==='measured'?'All markers measured.':result.status==='partial'?'Partial measurement — review the reported flags.':'No reliable latency estimate — check the selected path and signal.';
+   const summary=el('div','quality-metrics');
+   for(const [label,value] of [['Round-trip median',result.estimate?result.estimate.medianMs+' ms':'—'],['Marker spread',result.estimate?result.estimate.spreadMs+' ms':'—'],['Markers',result.detectedMarkers+'/'+result.expectedMarkers]]){
+    const metric=el('div','quality-tile');metric.append(el('span','',label),el('strong','',value));summary.append(metric);
+   }
+   resultSlot.append(summary,el('p','dialog-note','Capture gaps: '+(result.capture.gapFrames??'unknown')+' frames · missing input: '+(result.capture.missingFrames??'unknown')+' frames · clipped: '+result.clippedFrames+' frames.'));
+   if(result.flags.length)resultSlot.append(el('p','quality-warning',result.flags.map(x=>x.replaceAll('_',' ')).join(' · ')));
+   resultSlot.append(el('p','dialog-note','This measures the selected round-trip path, not MediaRecorder placement or physical underrun counts. Compensation is unchanged.'),btn('Download diagnostic report',()=>download(new Blob([JSON.stringify(result,null,2)],{type:'application/json'}),'SonicWave-audio-diagnostic.json'),'button'));
+  }catch(e){status.textContent=current.signal.aborted?'Diagnostic cancelled.':errorText(e);}
+  finally{if(controller===current)controller=null;busy=false;syncStatus();cancel.disabled=true;path.disabled=device.disabled=consent.disabled=false;run.disabled=!consent.checked;}
+ },'button primary');
+ run.disabled=true;consent.onchange=()=>run.disabled=!consent.checked||!!controller;
+ diagnostic.append(el('strong','quality-heading','Loopback latency'),el('p','dialog-note','Use your interface’s supported loopback or a quiet speaker-to-microphone path. Disable direct input monitoring to prevent feedback. Six quiet markers play over about 6 seconds. Delays up to 750 ms are searched; microphone audio is processed locally, never saved or uploaded.'),pathLabel,consentLabel,el('div','dialog-actions'),status,resultSlot);
+ diagnostic.querySelector('.dialog-actions').append(run,cancel);
+ dialog.addEventListener('close',()=>controller?.abort(new DOMException('Diagnostic cancelled','AbortError')),{once:true});
+ showDialog('Audio setup',info,section,el('p','dialog-note','Device labels may be unavailable until permission is granted. Browser-reported delays are not end-to-end measurements.'),diagnostic,btn('Done',()=>dialog.close(),'button primary'));
 }
 
 function qualityPanel(q){

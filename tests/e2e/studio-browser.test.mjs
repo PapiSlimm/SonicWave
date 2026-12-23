@@ -179,3 +179,95 @@ test('Chromium 16-track all-effects AudioWorklet render and repeated playback di
   console.log('Chromium 16-track worklet diagnostic',JSON.stringify(result));assert.equal(result.created,51);assert.equal(result.disposed,51);assert.deepEqual(errors,[]);
  }finally{await browser?.close();server.close();}
 });
+test('Chromium actual capture AudioWorklet + analysis Worker measure a known internal 80 ms loop', {timeout:40000}, async()=>{
+ const app=express();app.get('/probe',(_req,res)=>res.send('<!doctype html><button>Run loop test</button>'));app.use('/studio',express.static('studio'));
+ const server=app.listen(0,'127.0.0.1');await new Promise(r=>server.once('listening',r));let browser;
+ try{
+  browser=await chromium.launch({executablePath:process.env.CHROMIUM_EXECUTABLE||(existsSync(chromium.executablePath())?chromium.executablePath():'/usr/bin/chromium'),headless:true,args:['--no-sandbox','--disable-dev-shm-usage','--disable-gpu','--no-zygote']});
+  const page=await browser.newPage(),errors=[];page.on('pageerror',e=>errors.push(e.message));
+  await page.goto('http://127.0.0.1:'+server.address().port+'/probe');
+  await page.evaluate(async()=>{
+   const {capturePulseTrain,analyzeCaptured}=await import('/studio/audio-diagnostic-session.js');
+   document.querySelector('button').onclick=()=>{window.result=(async()=>{
+    const ctx=new AudioContext({sampleRate:48000});await ctx.resume();
+    const delay=ctx.createDelay(.9),gain=ctx.createGain();delay.delayTime.value=.08;gain.gain.value=-.7;delay.connect(gain);
+    try{
+     // Internal software path only; no microphone or sound output involved.
+     const capture=await capturePulseTrain(ctx,gain,{output:delay});
+     const result=await analyzeCaptured(capture);return {...result,rawTransferred:capture.samples.byteLength===0};
+    }finally{delay.disconnect();gain.disconnect();await ctx.close();}
+   })();};
+  });
+  await page.getByRole('button',{name:'Run loop test'}).click();
+  const r=await page.evaluate(()=>window.result);
+  console.log('Chromium internal loop diagnostic',JSON.stringify({rate:r.sampleRate,status:r.status,markers:r.detectedMarkers,estimate:r.estimate,capture:r.capture,rawTransferred:r.rawTransferred}));
+  assert.equal(r.status,'measured',JSON.stringify(r));assert.equal(r.detectedMarkers,6);assert.ok(Math.abs(r.estimate.medianMs-80)<=.06);assert.ok(r.readings.every(x=>x.polarity==='inverted'));assert.equal(r.capture.gapFrames,0);assert.equal(r.rawTransferred,true);assert.deepEqual(errors,[]);
+ }finally{await browser?.close();server.close();}
+});
+test('Chromium Audio setup diagnostic: consent, real fake-microphone cancellation, unreliable reading and report privacy',{timeout:65000},async()=>{
+ const app=express();app.use('/studio',(_req,res,next)=>{res.setHeader("Content-Security-Policy","default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; media-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");next();},express.static('studio'));
+ const server=app.listen(0,'127.0.0.1');await new Promise(r=>server.once('listening',r));let browser;
+ try{
+  browser=await chromium.launch({executablePath:process.env.CHROMIUM_EXECUTABLE||(existsSync(chromium.executablePath())?chromium.executablePath():'/usr/bin/chromium'),headless:true,args:['--no-sandbox','--disable-dev-shm-usage','--disable-gpu','--no-zygote','--use-fake-device-for-media-stream','--use-fake-ui-for-media-stream']});
+  const page=await browser.newPage({viewport:{width:1440,height:900},acceptDownloads:true}),errors=[];page.on('pageerror',e=>errors.push(e.message));
+  await page.addInitScript(()=>{const original=navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);window.probeStreams=[];navigator.mediaDevices.getUserMedia=async opts=>{const s=await original(opts);window.probeStreams.push(s);return s;};});
+  await page.goto('http://127.0.0.1:'+server.address().port+'/studio/');await page.waitForFunction(()=>document.querySelectorAll('.clip').length===8);
+  await page.locator('#nav-setup').click();
+  const run=page.getByRole('button',{name:'Run loopback test'}),consent=page.getByLabel('I prepared the selected path and set playback volume low.');
+  assert.equal(await run.isDisabled(),true);assert.equal(await page.evaluate(()=>window.probeStreams.length),0);
+  await page.getByLabel('Recording compensation (ms)').fill('25');await page.getByLabel('Recording compensation (ms)').press('Tab');await consent.check();await run.click();
+  await page.getByText('Capturing six quiet markers…').waitFor();await page.getByRole('button',{name:'Cancel test'}).click();await page.getByText('Diagnostic cancelled.',{exact:true}).waitFor();
+  await page.waitForFunction(()=>window.probeStreams.length===1&&window.probeStreams[0].getTracks().every(t=>t.readyState==='ended'));
+  // Fake microphone is independent from output: do not manufacture a valid reading.
+  await run.click();await page.getByText('No reliable latency estimate — check the selected path and signal.',{exact:true}).waitFor({timeout:25000});
+  const wait=page.waitForEvent('download');await page.getByRole('button',{name:'Download diagnostic report'}).click();
+  const file=await wait,raw=await readFile(await file.path(),'utf8'),r=JSON.parse(raw);
+  assert.equal(r.schema,'sonicwave-audio-diagnostic-v1');assert.equal(r.status,'unreliable');assert.equal(r.estimate,null);assert.equal(r.microphoneAudioStored,false);assert.ok(!('samples' in r));assert.ok(!('deviceId' in r.inputSettings));assert.equal(await page.getByLabel('Recording compensation (ms)').inputValue(),'25');
+  await page.waitForFunction(()=>window.probeStreams.length===2&&window.probeStreams.every(s=>s.getTracks().every(t=>t.readyState==='ended')));
+  // Closing a running diagnostic also releases the stream.
+  await run.click();await page.getByText('Capturing six quiet markers…').waitFor();await page.getByRole('button',{name:'Done',exact:true}).click();
+  await page.waitForFunction(()=>window.probeStreams.length===3&&window.probeStreams.every(s=>s.getTracks().every(t=>t.readyState==='ended')));
+  assert.equal(await page.locator('.clip').count(),8);assert.deepEqual(errors,[]);
+  console.log('Chromium diagnostic UI: consent gate; cancel/close released three streams; fake independent input refused; JSON metrics only; compensation and project unchanged');
+ }finally{await browser?.close();server.close();}
+});
+test('Chromium 30-second wall-clock 16-track realtime AudioContext playback observation',{timeout:85000},async()=>{
+ const app=express();app.get('/probe',(_req,res)=>res.send('<!doctype html><button>Run sustained test</button>'));app.use('/studio',express.static('studio'));
+ const server=app.listen(0,'127.0.0.1');await new Promise(r=>server.once('listening',r));let browser;
+ try{
+  browser=await chromium.launch({executablePath:process.env.CHROMIUM_EXECUTABLE||(existsSync(chromium.executablePath())?chromium.executablePath():'/usr/bin/chromium'),headless:true,args:['--no-sandbox','--disable-dev-shm-usage','--disable-gpu','--no-zygote']});
+  const page=await browser.newPage({viewport:{width:1440,height:900}}),errors=[];page.on('pageerror',e=>errors.push(e.message));
+  await page.goto('http://127.0.0.1:'+server.address().port+'/probe');
+  await page.evaluate(async()=>{
+   const {AudioEngine}=await import('/studio/engine.js'),{defaultEffects}=await import('/studio/dsp.js');
+   const NativeNode=window.AudioWorkletNode;let disposed=0,created=0,processorErrors=0;
+   window.AudioWorkletNode=class extends NativeNode{constructor(ctx,...args){super(ctx,...args);created++;this.port.addEventListener('message',e=>{if(e.data?.type==='disposed')disposed++;});this.port.start();this.addEventListener('processorerror',()=>processorErrors++);}};
+   document.querySelector('button').onclick=()=>{window.result=(async()=>{
+    const e=new AudioEngine(),ctx=e.context();await ctx.resume();
+    const rate=ctx.sampleRate,duration=35,n=rate*duration,b=ctx.createBuffer(2,n,rate),l=b.getChannelData(0),r=b.getChannelData(1);
+    for(let i=0;i<n;i++){l[i]=.07*Math.sin(i*2*Math.PI*440/rate);r[i]=.05*Math.sin(i*2*Math.PI*660/rate);}
+    e.add('test:long',b);
+    const fx=defaultEffects();for(const effect of Object.values(fx))effect.enabled=true;fx.delay.timeMs=100;fx.eq.midDb=4;fx.reverb.mix=.12;
+    const automation={gainDb:[{time:0,value:-18},{time:35,value:-10}],delayMix:[{time:0,value:.12},{time:35,value:.3}],reverbMix:[{time:0,value:.1},{time:35,value:.19}]};
+    const state={name:'Sustained acceptance',sampleRate:rate,bpm:120,masterEffects:defaultEffects(true),masterGainDb:-6,tracks:Array.from({length:16},(_,i)=>({id:'t'+i,name:'Bus '+i,muted:false,solo:false,gainDb:-14,pan:(i-7.5)/15,effects:fx,automation,clips:[{id:'c'+i,src:'test:long',name:'Continuous tone',startTime:0,sourceOffsetSec:0,durationSec:duration}]}))};
+    const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+    try{
+     if(!await e.play(state,0))throw Error('Failed playback');
+     const deadline=performance.now()+10000;while(e.meter()<.001){if(performance.now()>deadline||e.dspError)throw Error('No analyzer output');await wait(30);}
+     const begin=performance.now(),before=ctx.currentTime;let samples=0,zero=0,stalls=0,last=before,minMeter=1,maxMeter=0,maxPollGap=0,lastPoll=begin;
+     while(performance.now()-begin<30000){
+      await wait(250);if(e.dspError||ctx.state!=='running')throw Error('Audio processor/context failed');
+      const now=performance.now(),clock=ctx.currentTime,value=e.meter();if(clock<=last)stalls++;last=clock;maxPollGap=Math.max(maxPollGap,now-lastPoll);lastPoll=now;
+      samples++;if(value<.001)zero++;minMeter=Math.min(minMeter,value);maxMeter=Math.max(maxMeter,value);
+     }
+     const wallMs=performance.now()-begin,contextMs=(ctx.currentTime-before)*1000;
+     e.pause();const stopDeadline=performance.now()+10000;while(disposed!==17){if(performance.now()>stopDeadline)throw Error('Worklets not disposed');await wait(30);}
+     return {sampleRate:rate,wallMs,contextMs,pollSamples:samples,zeroMeterPolls:zero,clockStallPolls:stalls,minMeter,maxMeter,maxPollGapMs:maxPollGap,created,disposed,processorErrors,reportedBaseLatencyMs:Number.isFinite(ctx.baseLatency)?ctx.baseLatency*1000:null,reportedOutputLatencyMs:Number.isFinite(ctx.outputLatency)?ctx.outputLatency*1000:null};
+    }finally{e.pause();await ctx.close();window.AudioWorkletNode=NativeNode;}
+   })();};
+  });
+  await page.getByRole('button',{name:'Run sustained test'}).click();const r=await page.evaluate(()=>window.result);
+  console.log('Chromium sustained playback observation',JSON.stringify(r));
+  assert.ok(r.wallMs>=30000);assert.ok(r.contextMs/r.wallMs>.85&&r.contextMs/r.wallMs<1.15);assert.ok(r.pollSamples>=80);assert.equal(r.zeroMeterPolls,0);assert.equal(r.clockStallPolls,0);assert.equal(r.created,17);assert.equal(r.disposed,17);assert.equal(r.processorErrors,0);assert.deepEqual(errors,[]);
+ }finally{await browser?.close();server.close();}
+});

@@ -1,6 +1,6 @@
 {
   "name": "sonicwave-prod",
-  "version": "1.0.8",
+  "version": "1.0.9",
   "description": "",
   "main": "index.js",
   "directories": {
@@ -12,7 +12,7 @@
     "typecheck": "tsc -p tsconfig.json",
     "migrate": "tsx src/db/migrate.ts",
     "build": "esbuild src/server.ts --bundle --platform=node --format=cjs --packages=external --outfile=dist/server.cjs",
-    "check:studio": "node --check studio/app.js && node --check studio/engine.js && node --check studio/model.js && node --check studio/api.js && node --check studio/local.js && node --check studio/synth.js && node --check studio/backup.js && node --check studio/dsp.js && node --check studio/dsp-worklet.js && node --check studio/quality.js && node --check studio/quality-worker.js",
+    "check:studio": "node --check studio/app.js && node --check studio/engine.js && node --check studio/model.js && node --check studio/api.js && node --check studio/local.js && node --check studio/synth.js && node --check studio/backup.js && node --check studio/dsp.js && node --check studio/dsp-worklet.js && node --check studio/quality.js && node --check studio/quality-worker.js && node --check studio/audio-diagnostic.js && node --check studio/audio-diagnostic-worklet.js && node --check studio/audio-diagnostic-worker.js && node --check studio/audio-diagnostic-session.js",
     "e2e:studio": "tsx tests/e2e/studio-harness.ts",
     "test:cloud-smoke": "node scripts/cloud-smoke.mjs",
     "test:reliability": "node scripts/reliability-smoke.mjs",

@@ -1,0 +1,87 @@
+{
+  "release": "1.0.9",
+  "scope": "Local disposable acceptance and headless Chromium; not physical hardware or managed staging certification.",
+  "sourceTests": {
+    "passed": 103,
+    "failed": 0,
+    "skipped": 0
+  },
+  "browserTests": {
+    "passed": 8,
+    "failed": 0,
+    "skipped": 0,
+    "restoredBrowserWorkflowPassed": true,
+    "focusedDiagnosticRechecksPassed": 2
+  },
+  "internalSoftwareLoop": {
+    "rate": 48000,
+    "status": "measured",
+    "markers": 6,
+    "estimate": {
+      "medianMs": 80,
+      "minMs": 80,
+      "maxMs": 80,
+      "spreadMs": 0,
+      "medianAbsoluteDeviationMs": 0
+    },
+    "capture": {
+      "receivedFrames": 300000,
+      "missingFrames": 0,
+      "invalidFrames": 0,
+      "gapFrames": 0
+    },
+    "rawTransferred": true
+  },
+  "offlineDsp": {
+    "frames": 220800,
+    "rate": 48000,
+    "renderMs": 536.8999999994412,
+    "maxDiff": 4.470348358154297e-08,
+    "peak": 0.18557822704315186,
+    "tail": 693.0450650596646,
+    "created": 51,
+    "disposed": 51,
+    "processorErrors": 0
+  },
+  "sustainedPlayback": {
+    "sampleRate": 44100,
+    "wallMs": 30149.799999999814,
+    "contextMs": 29884.081632653062,
+    "pollSamples": 120,
+    "zeroMeterPolls": 0,
+    "clockStallPolls": 0,
+    "minMeter": 0.08635379738245502,
+    "maxMeter": 0.19870304860878663,
+    "maxPollGapMs": 273.70000000018626,
+    "created": 17,
+    "disposed": 17,
+    "processorErrors": 0,
+    "reportedBaseLatencyMs": 10,
+    "reportedOutputLatencyMs": 32
+  },
+  "readExercise": {
+    "requests": 592,
+    "unexpectedResponses": 0,
+    "p50Ms": 3.42,
+    "p95Ms": 16.43,
+    "maxMs": 136.94,
+    "durationMs": 60310
+  },
+  "recovery": {
+    "objects": 8,
+    "bytes": 13416584,
+    "sha256Verified": true,
+    "actualRollbackAndReupgrade": true,
+    "storageOutageReadiness": 503,
+    "storageOutageLiveness": 200
+  },
+  "dependencyAudit": {
+    "knownFindings": 0
+  },
+  "limitations": [
+    "Internal software delay, not physical round-trip latency.",
+    "Meter and clock observations are samples, not device underrun measurements.",
+    "Local PostgreSQL and Redis, S3 protocol emulator, local billing fixtures; no external provider or managed cloud execution.",
+    "The focused diagnostic rechecks do not add to the 112 distinct acceptance cases."
+  ]
+}
