@@ -30,16 +30,18 @@ try{
  await expect(media,{token:editor.token},200);
  await expect('/api/jobs/render',{method:'POST',token:owner.token,json:{projectId:pid,expectedVersion:0}},409);
  const queued=await (await expect('/api/jobs/render',{method:'POST',token:owner.token,json:{projectId:pid,expectedVersion:1}},202)).json();
+ await expect('/api/jobs/'+queued.jobId,{token:third.token},403);
  let completed;
- for(let i=0;i<90;i++){const poll=await (await expect('/api/jobs/'+queued.jobId,{token:owner.token},200)).json();if(poll.state==='failed')throw Error('Disposable render job failed');if(poll.state==='completed'){completed=poll;break;}await new Promise(r=>setTimeout(r,1000));}
+ for(let i=0;i<60;i++){const poll=await (await expect('/api/jobs/'+queued.jobId,{token:owner.token},200)).json();if(poll.state==='failed')throw Error('Disposable render job failed');if(poll.state==='completed'){completed=poll;break;}await new Promise(r=>setTimeout(r,3000));}
  assert.ok(completed?.result?.url,'render did not complete');
+ const quality=completed.result.quality;assert.equal(quality?.method,'ffmpeg-ebur128-pcm');assert.ok(Number.isFinite(quality.integratedLufs));assert.ok(Number.isFinite(quality.samplePeakDbfs)&&quality.samplePeakDbfs<=-5.9);assert.ok(Number.isFinite(quality.truePeakDbtp));
  const result=await fetch(completed.result.url,{signal:AbortSignal.timeout(30000)});assert.equal(result.status,200);
  const out=Buffer.from(await result.arrayBuffer());assert.equal(out.toString('ascii',0,4),'RIFF');assert.equal(out.toString('ascii',8,12),'WAVE');assert.ok(out.length>100000);
  let dataStart=-1,dataSize=0;for(let p=12;p+8<=out.length;){const length=out.readUInt32LE(p+4);if(out.toString('ascii',p,p+4)==='data'){dataStart=p+8;dataSize=length;break;}p+=8+length+(length%2);}
  assert.ok(dataStart>=0&&dataStart+dataSize<=out.length);assert.ok(Math.abs(dataSize/6/48000-6.25)<.05,'expected DSP effect tail');let peak=0,tail=0;for(let i=0;i<dataSize;i+=6){const x=Math.abs(out.readIntLE(dataStart+i,3))/8388608;peak=Math.max(peak,x);if(i/6>2.25*48000)tail+=x;}assert.ok(peak>0&&peak<=10**(-6/20)+.00001);assert.ok(tail>0,'expected non-silent DSP tail');
  await expect(path+'/collaborators/'+editor.user.id,{method:'DELETE',token:owner.token},200);
  await expect(media,{token:editor.token},404);
- console.log('PASS: readiness, JWT, storage upload/download, private media, editor grants, MIDI+audio+DSP save, Redis job, actual processed WAV artifact, revocation');
+ console.log('PASS: readiness, JWT, storage upload/download, private media, editor grants, MIDI+audio+DSP save, Redis job, actual processed WAV artifact and loudness analysis, job ownership, revocation');
 }finally{
  if(owner&&pid){try{await expect('/api/projects/'+encodeURIComponent(pid),{method:'DELETE',token:owner.token},200);}catch{console.warn('Disposable project cleanup failed; destroy disposable test stack');}}
 }

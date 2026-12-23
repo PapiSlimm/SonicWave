@@ -74,8 +74,8 @@ function coeff(type,f,db,q,sr){
  }return [b0/a0,b1/a0,b2/a0,a1/a0,a2/a0];
 }
 class Biquad{
- constructor(c){this.c=c;this.z1=[0,0];this.z2=[0,0];}
- sample(x,ch){const [b0,b1,b2,a1,a2]=this.c,y=b0*x+this.z1[ch];this.z1[ch]=b1*x-a1*y+this.z2[ch];this.z2[ch]=b2*x-a2*y;return y;}
+ constructor(c){this.b0=c[0];this.b1=c[1];this.b2=c[2];this.a1=c[3];this.a2=c[4];this.z1=[0,0];this.z2=[0,0];}
+ sample(x,ch){const y=this.b0*x+this.z1[ch];this.z1[ch]=this.b1*x-this.a1*y+this.z2[ch];this.z2[ch]=this.b2*x-this.a2*y;return y;}
 }
 class Ring{
  constructor(n){this.data=new Float32Array(Math.max(1,n));this.i=0;this.filtered=0;}
@@ -89,7 +89,7 @@ export class StereoDSP{
   this.gainAt=cursor(this.automation.gainDb,gainDb);this.delayAt=cursor(this.automation.delayMix,this.fx.delay.mix);this.reverbAt=cursor(this.automation.reverbMix,this.fx.reverb.mix);
   this.fixedGain=gain(gainDb);this.panL=Math.min(1,1-clamp(pan,-1,1));this.panR=Math.min(1,1+clamp(pan,-1,1));
   const e=this.fx.eq;this.filters=e.enabled?[new Biquad(coeff('low',e.lowHz,e.lowDb,1,sr)),new Biquad(coeff('peak',e.midHz,e.midDb,e.midQ,sr)),new Biquad(coeff('high',e.highHz,e.highDb,1,sr))]:[];
-  const c=this.fx.compressor;this.compGain=1;this.compAttack=Math.exp(-1/(c.attackMs*.001*sr));this.compRelease=Math.exp(-1/(c.releaseMs*.001*sr));this.makeup=gain(c.makeupDb);
+  const c=this.fx.compressor;this.compGain=1;this.compThreshold=gain(c.thresholdDb);this.compPower=1-1/c.ratio;this.compAttack=Math.exp(-1/(c.attackMs*.001*sr));this.compRelease=Math.exp(-1/(c.releaseMs*.001*sr));this.makeup=gain(c.makeupDb);
   this.delay=this.fx.delay.enabled?[new Ring(Math.round(sr*this.fx.delay.timeMs*.001)),new Ring(Math.round(sr*this.fx.delay.timeMs*.001))]:null;
   const rv=this.fx.reverb;this.combs=rv.enabled?[0,1].map(ch=>[.0297,.0371,.0411,.0437].map(s=>{const sec=s+ch*.0017;return {ring:new Ring(Math.round(sr*sec)),feedback:10**(-3*sec/rv.decaySec)};})):null;
   this.limitGain=1;this.ceiling=gain(this.fx.limiter.ceilingDb);this.limitRelease=Math.exp(-1/(this.fx.limiter.releaseMs*.001*sr));
@@ -97,10 +97,10 @@ export class StereoDSP{
  process(inL,inR,outL,outR,length=outL.length,offset=0){
   const c=this.fx.compressor,delay=this.fx.delay,lim=this.fx.limiter;
   for(let j=0;j<length;j++){const i=offset+j,t=this.frame++/this.sr;let l=clean(inL?.[i]??0),r=clean(inR?.[i]??inL?.[i]??0);
-   for(const f of this.filters){l=f.sample(l,0);r=f.sample(r,1);}
-   if(c.enabled){const level=20*Math.log10(Math.max(1e-12,Math.abs(l),Math.abs(r))),over=Math.max(0,level-c.thresholdDb),target=gain(-over*(1-1/c.ratio));const smooth=target<this.compGain?this.compAttack:this.compRelease;this.compGain=target+(this.compGain-target)*smooth;const g=this.compGain*this.makeup;l*=g;r*=g;}
+   for(let k=0;k<this.filters.length;k++){const f=this.filters[k];l=f.sample(l,0);r=f.sample(r,1);}
+   if(c.enabled){const peak=Math.max(Math.abs(l),Math.abs(r)),target=peak>this.compThreshold?(this.compThreshold/peak)**this.compPower:1;const smooth=target<this.compGain?this.compAttack:this.compRelease;this.compGain=target+(this.compGain-target)*smooth;const g=this.compGain*this.makeup;l*=g;r*=g;}
    if(this.delay){const wet=this.delayAt(t),dl=this.delay[0].delay(l,delay.feedback),dr=this.delay[1].delay(r,delay.feedback);l=l*(1-wet)+dl*wet;r=r*(1-wet)+dr*wet;}
-   if(this.combs){const wet=this.reverbAt(t);let rl=0,rr=0;for(const x of this.combs[0])rl+=x.ring.comb(l,x.feedback);for(const x of this.combs[1])rr+=x.ring.comb(r,x.feedback);l=l*(1-wet)+rl*.25*wet;r=r*(1-wet)+rr*.25*wet;}
+   if(this.combs){const wet=this.reverbAt(t);let rl=0,rr=0;for(let k=0;k<4;k++){const a=this.combs[0][k],b=this.combs[1][k];rl+=a.ring.comb(l,a.feedback);rr+=b.ring.comb(r,b.feedback);}l=l*(1-wet)+rl*.25*wet;r=r*(1-wet)+rr*.25*wet;}
    const g=this.automation.gainDb?.length?gain(this.gainAt(t)):this.fixedGain;l*=g*this.panL;r*=g*this.panR;
    if(lim.enabled){const peak=Math.max(Math.abs(l),Math.abs(r),1e-12),target=Math.min(1,this.ceiling/peak);this.limitGain=target<this.limitGain?target:target+(this.limitGain-target)*this.limitRelease;l*=this.limitGain;r*=this.limitGain;l=clamp(l,-this.ceiling,this.ceiling);r=clamp(r,-this.ceiling,this.ceiling);}
    outL[i]=clean(l);outR[i]=clean(r);

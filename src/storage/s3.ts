@@ -26,7 +26,7 @@ import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { createWriteStream, createReadStream } from "node:fs";
 import { promises as fs } from "node:fs";
 import { pipeline } from "node:stream/promises";
-import { Readable, PassThrough, type Writable } from "node:stream";
+import { Readable, PassThrough, Transform, type Writable } from "node:stream";
 import os from "node:os";
 import path from "node:path";
 import type { StoragePort } from "../audio/renderWorker.js";
@@ -69,6 +69,16 @@ export function createS3Client(cfg: S3Config): S3Client {
   });
 }
 
+/** Bound streamed bytes even if object Content-Length is absent or inaccurate. */
+export function limitAudioBytes(maxBytes:number):Transform {
+  let total=0;
+  return new Transform({transform(chunk:Buffer,_encoding,callback){
+    total+=chunk.length;
+    if(total>maxBytes){callback(Error("Render source exceeds byte limit"));return;}
+    callback(null,chunk);
+  }});
+}
+
 // ── S3 Storage adapter ────────────────────────────────────────────────────────
 
 export class S3Storage implements StoragePort {
@@ -92,14 +102,18 @@ export class S3Storage implements StoragePort {
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "sw-fetch-"));
     const localPath = path.join(tmpDir, path.basename(key));
 
-    const resp = await this.client.send(
-      new GetObjectCommand({ Bucket: this.cfg.bucket, Key: key }),
-    );
-    if (!resp.Body) throw new Error(`S3 GetObject returned empty body for key: ${key}`);
-
-    const body = resp.Body as Readable;
-    await pipeline(body, createWriteStream(localPath));
-    return localPath;
+    try {
+      const resp = await this.client.send(new GetObjectCommand({ Bucket: this.cfg.bucket, Key: key }));
+      if (!resp.Body) throw new Error("S3 GetObject returned empty body");
+      const body = resp.Body as Readable;
+      const maxBytes=100*1024**2;
+      if((resp.ContentLength??0)>maxBytes){body.destroy();throw Error("Render source exceeds 100 MB limit");}
+      await pipeline(body,limitAudioBytes(maxBytes),createWriteStream(localPath));
+      return localPath;
+    } catch(error) {
+      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {}); // never leave a partial source behind
+      throw error;
+    }
   }
 
   /**

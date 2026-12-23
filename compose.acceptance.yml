@@ -39,7 +39,7 @@ services:
       DATABASE_SSL_MODE: disable
       REDIS_URL: redis://redis:6379
       JWT_SECRET: disposable-acceptance-secret-never-for-production
-      CORS_ORIGINS: http://localhost:8080
+      CORS_ORIGINS: https://sonicwave-acceptance.example.test
       STORAGE_BUCKET: sonicwave-acceptance
       AWS_REGION: us-east-1
       AWS_ACCESS_KEY_ID: sonicwave-test

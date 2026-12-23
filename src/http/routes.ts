@@ -24,7 +24,7 @@ import { isPaidPlan, priceIdFor } from "../billing/plans.js";
 import express, { Router, Request, Response } from "express";
 import { readdirSync, readFileSync } from "fs";
 import { join } from "path";
-import { v4 as uuidv4 } from "uuid";
+import { randomUUID as uuidv4 } from "node:crypto";
 import Busboy from "busboy";
 import type Stripe from "stripe";
 import type { Db } from "../db/pg.js";

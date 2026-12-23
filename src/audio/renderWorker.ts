@@ -13,6 +13,7 @@ import path from "node:path";
 import { buildMixArgs, type ProjectMix } from "./renderCommand.ts";
 import { usesDSP } from "../../studio/dsp.js";
 import { renderDSP } from "./dspRender.ts";
+import { analyzeRenderedWav, type RenderQuality } from "./quality.ts";
 import { midiWav } from "../../studio/synth.js";
 import { randomUUID } from "node:crypto";
 
@@ -34,6 +35,7 @@ export interface RenderResult {
   key: string;
   url: string;
   bytes: number;
+  quality: RenderQuality | null;
 }
 
 function runFfmpeg(ffmpeg: string, args: string[]): Promise<void> {
@@ -66,9 +68,14 @@ export async function runRender(
     // Muted tracks and tracks silenced by another track's solo are never fetched.
     const soloed = mix.tracks.some((t) => t.solo && !t.muted);
     let totalBytes = 0;
+    // Repeated trims of one authorised source (or one MIDI id) reuse the materialised file.
+    const materialized = new Map<string, string>();
     for (const track of mix.tracks) {
       if (track.muted || (soloed && !track.solo)) continue;
       for (const clip of track.clips) {
+        const cacheKey = (clip.midi ? "midi:" : "asset:") + clip.src;
+        const cached = materialized.get(cacheKey);
+        if (cached) { clip.src = cached; continue; }
         if (clip.midi) {
           // Embedded MIDI is synthesised locally from the validated pattern (same
           // PCM the browser plays). Never fetched, so it needs no media grant.
@@ -79,7 +86,8 @@ export async function runRender(
           clip.src = await deps.storage.fetchToLocal(clip.src);
         }
         totalBytes += (await fs.stat(clip.src)).size;
-        if (totalBytes > 1024 ** 3) throw new Error("Render exceeds input byte budget");
+        if (totalBytes > 1024 ** 3) throw new Error("Render exceeds unique input byte budget");
+        materialized.set(cacheKey, clip.src);
       }
     }
     await deps.onProgress?.(25);
@@ -92,13 +100,17 @@ export async function runRender(
       await runFfmpeg(ffmpeg, plan.args);
     }
     await deps.onProgress?.(80);
+    // Measurement is advisory: a scan failure must not destroy a valid WAV.
+    let quality: RenderQuality | null = null;
+    try { quality = await analyzeRenderedWav(ffmpeg, outPath); } catch { /* null = unavailable */ }
+    await deps.onProgress?.(90);
 
     const stat = await fs.stat(outPath);
     const key = `exports/${projectId}/${jobId}-master.wav`;
     const url = await deps.storage.upload(outPath, key);
     await deps.onProgress?.(100);
 
-    return { key, url, bytes: stat.size };
+    return { key, url, bytes: stat.size, quality };
   } finally {
     await fs.rm(workDir, { recursive: true, force: true }).catch(() => {});
   }

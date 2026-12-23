@@ -159,7 +159,7 @@ async function main() {
 
   app.get("/", (_req, res) => res.json({
     service:  "SonicWave API",
-    version:  process.env.npm_package_version ?? "1.0.0",
+    version:  process.env.npm_package_version ?? "1.0.5",
     status:   "ok",
     docs:     "/health/ready",
   }));
@@ -177,7 +177,7 @@ async function main() {
   const storage = createS3StorageFromEnv();
 
   // ── All REST routes ─────────────────────────────────────────────────────────
-  const audioQueue = new Queue("audio-processing", { connection: redis });
+  const audioQueue = new Queue("audio-processing", { connection: redis, defaultJobOptions: { removeOnComplete: { age: 86400, count: 500 }, removeOnFail: { age: 604800, count: 1000 } } });
   const authz      = makeProjectAuthz(db);
 
   // Socket.IO is created further down; routes reach it through this late-bound reference.
@@ -280,7 +280,7 @@ async function main() {
     },
   );
 
-  httpServer.listen(config.port, "0.0.0.0", () => {
+  httpServer.listen(config.port, process.env.SONICWAVE_BIND_LOOPBACK === "1" ? "127.0.0.1" : "0.0.0.0", () => {
     logger.info({ port: config.port, env: config.nodeEnv }, "SonicWave server listening");
     logger.info({
       routes:   "all wired",

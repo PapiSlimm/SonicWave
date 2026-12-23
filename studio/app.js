@@ -20,7 +20,7 @@ function syncStatus(){
  $('save').disabled=saving||busy;$('undo').disabled=!history.past.length||busy;$('redo').disabled=!history.future.length||busy;
  $('account-label').textContent=api.user?(api.user.email||'Cloud account'):'Local workspace';$('connection-label').textContent=session.mode==='cloud'?'Cloud project':'Local audio engine';$('connection-detail').textContent=session.mode==='cloud'?(socket?.connected?'Live update channel':'Cloud API • live channel offline'):'Audio stays on this device';$('engine-mode').textContent=session.mode==='cloud'?'Cloud + browser':'Browser';
 }
-function guardSwitch(){return !recording&&!recordPending&&!busy&&!saving&&(!dirty||confirm(session.mode==='local'?'Leave session? A local recovery draft is kept when available.':'Discard unsaved cloud changes?'));}
+function guardSwitch(){if(engine.rendering){message('Wait for the mix render or analysis to finish',true);return false;}return !recording&&!recordPending&&!busy&&!saving&&(!dirty||confirm(session.mode==='local'?'Leave session? A local recovery draft is kept when available.':'Discard unsaved cloud changes?'));}
 async function withBusy(work){if(busy||recording||recordPending)return;busy=true;syncStatus();try{await work();}catch(e){report(e);}finally{busy=false;syncStatus();}}
 function setState(next,{historyRecord=true}={}){
  if(recording||recordPending){message('Stop recording before editing the arrangement',true);return false;}
@@ -388,11 +388,31 @@ async function audioSetup(){
  showDialog('Audio setup',info,section,el('p','dialog-note','Device labels may be unavailable until microphone permission is granted. These are session-only settings, not measured end-to-end latency.'),btn('Done',()=>dialog.close(),'button primary'));
 }
 
+function qualityPanel(q){
+ const box=el('section','quality-results');box.setAttribute('aria-label','Mix quality results');
+ if(!q){box.append(el('p','dialog-note','Master measurement unavailable for this render.'));return box;}
+ const browser=q.method==='browser-float-4x-estimate';
+ box.append(el('h3','quality-heading',browser?'Browser mix analysis':'Encoded cloud WAV analysis'));
+ const metrics=el('div','quality-metrics');
+ const field=(name,value,unit)=>{const tile=el('div','quality-tile');tile.append(el('span','',name),el('strong','',Number.isFinite(value)?value.toFixed(1):'—'),el('small','',unit));metrics.append(tile);};
+ field('Integrated',q.integratedLufs,'LUFS');field('Sample peak',q.samplePeakDbfs,'dBFS');field(browser?'Est. true peak':'True peak',q.truePeakDbtp,'dBTP');box.append(metrics);
+ const details=el('p','dialog-note');
+ details.textContent=browser?'Pre-quantization float mix · '+q.durationSeconds.toFixed(2)+' s · '+q.overloadFrames.toLocaleString()+' overloaded frames. Four-times intersample estimate; no normalization applied.':'Scan of the actual 24-bit WAV · FFmpeg EBU R128 filter. No normalization applied.';
+ box.append(details);
+ if(browser){const extra=el('p','dialog-note');extra.textContent='Max momentary: '+(Number.isFinite(q.maxMomentaryLufs)?q.maxMomentaryLufs.toFixed(1)+' LUFS':'—')+' · Max short-term: '+(Number.isFinite(q.maxShortTermLufs)?q.maxShortTermLufs.toFixed(1)+' LUFS':'—');box.append(extra);}
+ if(q.integratedLufs===null)box.append(el('p','dialog-note','Integrated loudness unavailable: signal below gate or too short.'));
+ if((q.overloadFrames||0)>0||q.truePeakDbtp>0)box.append(el('p','quality-warning','Overload risk detected. Reduce master gain or limiter ceiling and re-analyze before export.'));
+ else if(Number.isFinite(q.truePeakDbtp)&&q.truePeakDbtp> -1)box.append(el('p','quality-warning','Limited peak headroom. Review your destination’s delivery requirements.'));
+ return box;
+}
 function exportDialog(){
  const note=el('p','dialog-note','Browser export renders the current arrangement as stereo 16-bit PCM WAV. Cloud render uses the saved project and the server’s 24-bit WAV pipeline.');
- const status=el('p','dialog-note'),localButton=btn('Export on this device',async()=>{localButton.disabled=true;status.textContent='Rendering…';try{if(missingActive())throw Error('Some active audio is missing');const result=await engine.export(state);download(result,state.name+'.wav');status.textContent='WAV generated · '+(result.size/1048576).toFixed(2)+' MB';message('WAV exported');}catch(e){status.textContent=errorText(e);}finally{localButton.disabled=false;}},'button primary');showDialog('Export audio',note,localButton,status);
+ const status=el('p','dialog-note'),results=el('div','quality-result-slot');
+ const localButton=btn('Export on this device',async()=>{localButton.disabled=analyzeButton.disabled=true;status.textContent='Rendering…';try{if(missingActive())throw Error('Some active audio is missing');const snapshot=structuredClone(state),result=await engine.export(snapshot);download(result,snapshot.name+'.wav');status.textContent='WAV generated · '+(result.size/1048576).toFixed(2)+' MB';message('WAV exported');}catch(e){status.textContent=errorText(e);}finally{localButton.disabled=analyzeButton.disabled=false;}},'button primary');
+ const analyzeButton=btn('Analyze mix',async()=>{analyzeButton.disabled=localButton.disabled=true;results.replaceChildren();status.textContent='Rendering mix for analysis…';const snapshot=structuredClone(state),rev=revision,project=session.id;try{if(missingActive())throw Error('Some active audio is missing');const q=await engine.analyze(snapshot,p=>{status.textContent='Analyzing mix · '+Math.round(p*100)+'%';});if(revision!==rev||session.id!==project){status.textContent='Arrangement changed during analysis. Analyze again.';return;}results.replaceChildren(qualityPanel(q));status.textContent='Analysis complete · '+snapshot.name;}catch(e){status.textContent=errorText(e);}finally{localButton.disabled=analyzeButton.disabled=false;}},'button');
+ const actions=el('div','dialog-actions');actions.append(localButton,analyzeButton);showDialog('Export & analyze audio',note,actions,status,results);
  if(session.mode==='cloud'){const cloud=btn('Queue cloud render',async()=>{cloud.disabled=true;try{if(dirty&&!await saveProject())throw Error('Save the project before rendering');const r=await api.render(session.id,session.version);status.textContent='Queued job '+r.jobId;const progress=el('progress','dialog-progress');progress.max=100;progress.value=0;content.append(progress);
- for(let i=0;i<150&&dialog.open;i++){await new Promise(resolve=>setTimeout(resolve,2000));const job=await api.job(r.jobId);progress.value=typeof job.progress==='number'?job.progress:0;status.textContent='Cloud render: '+job.state+' ('+progress.value+'%)';if(job.state==='failed')throw Error('Cloud render failed');if(job.state==='completed'&&job.result?.url){const a=el('a','button primary','Download rendered WAV');a.href=job.result.url;a.target='_blank';a.rel='noopener noreferrer';content.append(a);status.textContent='Cloud WAV ready';return;}}
+ for(let i=0;i<100&&dialog.open;i++){await new Promise(resolve=>setTimeout(resolve,3000));const job=await api.job(r.jobId);progress.value=typeof job.progress==='number'?job.progress:0;status.textContent='Cloud render: '+job.state+' ('+progress.value+'%)';if(job.state==='failed')throw Error('Cloud render failed');if(job.state==='completed'&&job.result?.url){const a=el('a','button primary','Download rendered WAV');a.href=job.result.url;a.target='_blank';a.rel='noopener noreferrer';content.append(a);results.replaceChildren(qualityPanel(job.result.quality));status.textContent='Cloud WAV ready';return;}}
  status.textContent='Render continues on the server; job ID: '+r.jobId;
  }catch(e){status.textContent=errorText(e);}finally{cloud.disabled=false;}},'button');content.append(cloud);}
 }

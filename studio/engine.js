@@ -36,11 +36,11 @@ function advancedGraph(ctx,state,destination,anchor,pos,onError){
  return {master,tracks,disconnect(){master.disconnect();for(const t of tracks.values()){t.input.disconnect();t.fx.disconnect();}}};
 }
 export class AudioEngine{
- constructor(){this.ctx=null;this.buffers=new Map();this.sources=[];this.playing=false;this.position=0;this.anchor=0;this.graph=null;this.analyser=null;this.generation=0;this.meterData=new Float32Array(512);this.dspError=null;}
+ constructor(){this.ctx=null;this.buffers=new Map();this.sources=[];this.playing=false;this.position=0;this.anchor=0;this.graph=null;this.analyser=null;this.generation=0;this.meterData=new Float32Array(512);this.dspError=null;this.rendering=false;}
  duration(state){if(!usesDSP(state))return projectLength(state,this.buffers);const end=projectLength({...state,tracks:activeDSPTracks(state)},this.buffers);return end>0?end+effectTail(state):0;}
  context(){return this.ctx??=new (window.AudioContext||window.webkitAudioContext)({latencyHint:"interactive"});}
  async decode(blob){if(blob.size>100*1024**2)throw Error('Audio file exceeds the 100 MB studio limit');const b=await this.context().decodeAudioData(await blob.arrayBuffer());if(b.duration>600)throw Error('Audio source exceeds 10 minutes');return b;}
- add(key,buffer){const current=[...this.buffers.values()].reduce((n,b)=>n+b.length*b.numberOfChannels*4,0);if(!this.buffers.has(key)&&current+buffer.length*buffer.numberOfChannels*4>256*1024**2)throw Error('Decoded audio memory limit reached');this.buffers.set(key,buffer);}
+ add(key,buffer){const current=[...this.buffers.values()].reduce((n,b)=>n+b.length*b.numberOfChannels*4,0);const old=this.buffers.get(key);if(current-(old?old.length*old.numberOfChannels*4:0)+buffer.length*buffer.numberOfChannels*4>256*1024**2)throw Error('Decoded audio memory limit reached');this.buffers.set(key,buffer);}
  clear(){this.pause();this.position=0;this.buffers.clear();}
  time(){return this.playing?this.position+Math.max(0,this.context().currentTime-this.anchor):this.position;}
  pause(){this.generation++;this.position=this.time();this.playing=false;for(const s of this.sources){try{s.stop();s.disconnect();}catch{}}this.sources=[];this.graph?.disconnect();this.graph=null;this.analyser?.disconnect();this.analyser=null;}
@@ -54,7 +54,7 @@ export class AudioEngine{
   this.graph=advanced?advancedGraph(ctx,state,this.analyser,this.anchor,this.position,e=>{if(generation===this.generation)this.dspError=e;}):graph(ctx,state,this.analyser);
   for(const clip of plan){const s=ctx.createBufferSource();s.buffer=this.buffers.get(clip.src);s.connect(this.graph.tracks.get(clip.trackId).input);s.start(this.anchor+clip.when,clip.offset,clip.duration);this.sources.push(s);}this.playing=true;return true;
  }
- async export(state){
+ async _renderBuffer(state){
   const end=projectLength(state,this.buffers);if(end<=0)throw Error('Add audio before exporting');
   const advanced=usesDSP(state),sampleRate=state.sampleRate||48000,dryEnd=advanced?projectLength({...state,tracks:activeDSPTracks(state)},this.buffers):end;
   if(advanced)assertDSPBudget(state,dryEnd,sampleRate);else if(end>180)throw Error('Local export supports sessions up to 3 minutes; use cloud render for longer projects');
@@ -63,7 +63,24 @@ export class AudioEngine{
   if(advanced)await loadDSP(ctx);
   const g=advanced?advancedGraph(ctx,state,ctx.destination,0,0,e=>{error=e;}):graph(ctx,state,ctx.destination);
   for(const clip of schedulePlan(state,this.buffers)){const s=ctx.createBufferSource();s.buffer=this.buffers.get(clip.src);s.connect(g.tracks.get(clip.trackId).input);s.start(clip.when,clip.offset,clip.duration);}
-  const result=await ctx.startRendering();g.disconnect();if(error)throw error;return new Blob([wavBytes(result)],{type:'audio/wav'});
+  const result=await ctx.startRendering();g.disconnect();if(error)throw error;return result;
  }
+ async _exclusiveRender(work){if(this.rendering)throw Error('Another mix render is in progress');this.rendering=true;try{return await work();}finally{this.rendering=false;}}
+ async export(state){return this._exclusiveRender(async()=>new Blob([wavBytes(await this._renderBuffer(state))],{type:'audio/wav'}));}
+ async analyze(state,onProgress){return this._exclusiveRender(async()=>{
+  const buffer=await this._renderBuffer(state);const worker=new Worker(new URL('./quality-worker.js',import.meta.url),{type:'module'});
+  const send=message=>new Promise((resolve,reject)=>{
+   const timer=setTimeout(()=>done(Error('Mix analysis timed out')),30000);
+   function done(error,value){clearTimeout(timer);worker.onmessage=null;worker.onerror=null;worker.onmessageerror=null;error?reject(error):resolve(value);}
+   worker.onmessage=e=>e.data.ok?done(null,e.data.result):done(Error(e.data.error||'Mix analysis failed'));
+   worker.onerror=()=>done(Error('Mix analysis worker failed'));worker.onmessageerror=()=>done(Error('Mix analysis worker response invalid'));
+   try{worker.postMessage(message,message.type==='chunk'?[message.left.buffer,message.right.buffer]:[]);}catch(e){done(e);}
+  });
+  try{await send({type:'start',rate:buffer.sampleRate});
+   const l=buffer.getChannelData(0),r=buffer.getChannelData(1);
+   for(let i=0;i<l.length;i+=32768){const end=Math.min(l.length,i+32768);await send({type:'chunk',left:l.slice(i,end),right:r.slice(i,end)});onProgress?.(end/l.length);}
+   return await send({type:'finish'});
+  }finally{worker.terminate();}
+ });}
  meter(){if(!this.analyser)return 0;const data=this.meterData;this.analyser.getFloatTimeDomainData(data);return Math.min(1,Math.sqrt(data.reduce((sum,x)=>sum+x*x,0)/data.length)*3);}
 }
