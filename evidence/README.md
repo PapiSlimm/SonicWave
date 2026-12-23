@@ -1,0 +1,3 @@
+# L100.8 local performance evidence
+
+`l1008-dsp-benchmarks.json` contains **all** final recorded A/B trials (3 isolated rounds, 2 competing-worker rounds), plus the separate 30-second/48 kHz and 12-second/96 kHz strict timing diagnostics. The observations are synthetic offline CPU processing measurements, not physical audio latency, real driver callbacks, or guaranteed no-underrun certification. See the release README and engineering report for reproduction commands, limitations and next release gates. No audio, customer data, credentials or external provider responses are stored in this evidence file.

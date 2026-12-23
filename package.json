@@ -1,6 +1,6 @@
 {
   "name": "sonicwave-prod",
-  "version": "1.0.7",
+  "version": "1.0.8",
   "description": "",
   "main": "index.js",
   "directories": {
@@ -17,6 +17,8 @@
     "test:cloud-smoke": "node scripts/cloud-smoke.mjs",
     "test:reliability": "node scripts/reliability-smoke.mjs",
     "test:release-probe": "node scripts/release-probe.mjs",
+    "bench:dsp:compare": "node scripts/compare-dsp.mjs",
+    "test:browser": "node --test tests/e2e/studio-browser.test.mjs",
     "bench:dsp": "node scripts/bench-dsp.mjs"
   },
   "keywords": [],

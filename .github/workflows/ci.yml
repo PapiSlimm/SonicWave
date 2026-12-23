@@ -81,6 +81,8 @@ jobs:
           grep -Eq "^# skipped 0$" /tmp/sonicwave-tests.tap
       - name: Static studio checks
         run: npm run check:studio
+      - name: Synthetic DSP timing diagnostic (not device certification)
+        run: npm run bench:dsp
 
   build:
     name: Production build

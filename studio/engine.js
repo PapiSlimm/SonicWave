@@ -25,15 +25,36 @@ async function loadDSP(ctx){
  await promise;
 }
 function advancedGraph(ctx,state,destination,anchor,pos,onError){
- const anchorFrame=Math.round(anchor*ctx.sampleRate);
+ const anchorFrame=Math.round(anchor*ctx.sampleRate),nodes=[],inputs=[],tracks=new Map(),failed=new WeakSet();
+ let disconnected=false;
+ // Close the main-side port only after the processor confirms it has released
+ // state; for completed offline contexts there is no active render thread.
+ function disconnect(){
+  if(disconnected)return;disconnected=true;
+  for(const input of inputs)input.disconnect();
+  for(const n of nodes){
+   n.onprocessorerror=null;
+   try{
+    if(ctx.state==='closed'||failed.has(n))n.port.close();
+    else{
+     n.port.onmessage=e=>{if(e.data?.type==='disposed'){n.port.onmessage=null;n.port.close();}};
+     n.port.postMessage({type:'dispose'});
+    }
+   }catch{n.port.close();}
+   n.disconnect();
+  }
+ }
  const node=(effects,automation,gainDb,pan,master=false)=>{
   const n=new AudioWorkletNode(ctx,'sonicwave-dsp',{numberOfInputs:1,numberOfOutputs:1,outputChannelCount:[2],channelCount:2,channelCountMode:'explicit',channelInterpretation:'speakers',processorOptions:{effects,automation,gainDb,pan,master,anchorFrame,startSeconds:pos}});
-  n.onprocessorerror=()=>onError?.(Error('Audio DSP processor failed'));return n;
+  nodes.push(n);n.onprocessorerror=()=>{failed.add(n);n.port.close();onError?.(Error('Audio DSP processor failed'));};return n;
  };
- const master=node(state.masterEffects,state.masterAutomation,state.masterGainDb,0,true);master.connect(destination);
- const tracks=new Map();
- for(const t of activeDSPTracks(state)){const input=ctx.createGain();input.channelCount=2;input.channelCountMode='explicit';input.channelInterpretation='speakers';const fx=node(t.effects,t.automation,t.gainDb,t.pan);input.connect(fx);fx.connect(master);tracks.set(t.id,{input,fx});}
- return {master,tracks,disconnect(){master.disconnect();for(const t of tracks.values()){t.input.disconnect();t.fx.disconnect();}}};
+ try{
+  const master=node(state.masterEffects,state.masterAutomation,state.masterGainDb,0,true);master.connect(destination);
+  for(const t of activeDSPTracks(state)){
+   const input=ctx.createGain();inputs.push(input);input.channelCount=2;input.channelCountMode='explicit';input.channelInterpretation='speakers';const fx=node(t.effects,t.automation,t.gainDb,t.pan);input.connect(fx);fx.connect(master);tracks.set(t.id,{input,fx});
+  }
+  return {master,tracks,disconnect};
+ }catch(e){disconnect();throw e;}
 }
 export class AudioEngine{
  constructor(){this.ctx=null;this.buffers=new Map();this.sources=[];this.playing=false;this.position=0;this.anchor=0;this.graph=null;this.analyser=null;this.generation=0;this.meterData=new Float32Array(512);this.dspError=null;this.rendering=false;}
@@ -43,7 +64,7 @@ export class AudioEngine{
  add(key,buffer){const current=[...this.buffers.values()].reduce((n,b)=>n+b.length*b.numberOfChannels*4,0);const old=this.buffers.get(key);if(current-(old?old.length*old.numberOfChannels*4:0)+buffer.length*buffer.numberOfChannels*4>256*1024**2)throw Error('Decoded audio memory limit reached');this.buffers.set(key,buffer);}
  clear(){this.pause();this.position=0;this.buffers.clear();}
  time(){return this.playing?this.position+Math.max(0,this.context().currentTime-this.anchor):this.position;}
- pause(){this.generation++;this.position=this.time();this.playing=false;for(const s of this.sources){try{s.stop();s.disconnect();}catch{}}this.sources=[];this.graph?.disconnect();this.graph=null;this.analyser?.disconnect();this.analyser=null;}
+ pause(){this.generation++;this.position=this.time();this.playing=false;for(const s of this.sources){try{s.stop();}catch{}try{s.disconnect();}catch{}}this.sources=[];this.graph?.disconnect();this.graph=null;this.analyser?.disconnect();this.analyser=null;}
  stop(){this.pause();this.position=0;}
  async play(state,pos=this.position){this.pause();this.dspError=null;const generation=this.generation,ctx=this.context(),advanced=usesDSP(state);await ctx.resume();
   if(advanced){const end=projectLength({...state,tracks:activeDSPTracks(state)},this.buffers);assertDSPBudget(state,end,ctx.sampleRate);await loadDSP(ctx);}
@@ -51,8 +72,10 @@ export class AudioEngine{
   this.position=clamp(pos,0,this.duration(state));this.anchor=Math.ceil((ctx.currentTime+.05)*ctx.sampleRate)/ctx.sampleRate;
   const plan=schedulePlan(state,this.buffers,this.position);if(!plan.length)return false;
   this.analyser=ctx.createAnalyser();this.analyser.fftSize=512;this.analyser.connect(ctx.destination);
-  this.graph=advanced?advancedGraph(ctx,state,this.analyser,this.anchor,this.position,e=>{if(generation===this.generation)this.dspError=e;}):graph(ctx,state,this.analyser);
-  for(const clip of plan){const s=ctx.createBufferSource();s.buffer=this.buffers.get(clip.src);s.connect(this.graph.tracks.get(clip.trackId).input);s.start(this.anchor+clip.when,clip.offset,clip.duration);this.sources.push(s);}this.playing=true;return true;
+  try{
+   this.graph=advanced?advancedGraph(ctx,state,this.analyser,this.anchor,this.position,e=>{if(generation===this.generation)this.dspError=e;}):graph(ctx,state,this.analyser);
+   for(const clip of plan){const s=ctx.createBufferSource();this.sources.push(s);s.buffer=this.buffers.get(clip.src);s.connect(this.graph.tracks.get(clip.trackId).input);s.start(this.anchor+clip.when,clip.offset,clip.duration);}this.playing=true;return true;
+  }catch(e){this.pause();throw e;}
  }
  async _renderBuffer(state){
   const end=projectLength(state,this.buffers);if(end<=0)throw Error('Add audio before exporting');
@@ -62,8 +85,10 @@ export class AudioEngine{
   const ctx=new OfflineAudioContext(2,Math.max(1,Math.ceil(duration*sampleRate)),sampleRate);let error=null;
   if(advanced)await loadDSP(ctx);
   const g=advanced?advancedGraph(ctx,state,ctx.destination,0,0,e=>{error=e;}):graph(ctx,state,ctx.destination);
-  for(const clip of schedulePlan(state,this.buffers)){const s=ctx.createBufferSource();s.buffer=this.buffers.get(clip.src);s.connect(g.tracks.get(clip.trackId).input);s.start(clip.when,clip.offset,clip.duration);}
-  const result=await ctx.startRendering();g.disconnect();if(error)throw error;return result;
+  try{
+   for(const clip of schedulePlan(state,this.buffers)){const s=ctx.createBufferSource();s.buffer=this.buffers.get(clip.src);s.connect(g.tracks.get(clip.trackId).input);s.start(clip.when,clip.offset,clip.duration);}
+   const result=await ctx.startRendering();if(error)throw error;return result;
+  }finally{g.disconnect();}
  }
  async _exclusiveRender(work){if(this.rendering)throw Error('Another mix render is in progress');this.rendering=true;try{return await work();}finally{this.rendering=false;}}
  async export(state){return this._exclusiveRender(async()=>new Blob([wavBytes(await this._renderBuffer(state))],{type:'audio/wav'}));}
