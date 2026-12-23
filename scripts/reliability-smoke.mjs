@@ -101,6 +101,43 @@ async function restoreStorage(){
  for(const item of entries){const bytes=await readFile(join(dir,item.name));assert.equal(hash(bytes),item.sha);await s3.send(new PutObjectCommand({Bucket:bucket,Key:item.key,Body:bytes,ContentType:'audio/wav'}));const copied=await s3.send(new GetObjectCommand({Bucket:bucket,Key:item.key}));assert.equal(hash(Buffer.from(await copied.Body.transformToByteArray())),item.sha);}
  console.log('PASS: restored and re-read all '+entries.length+' objects from a separate storage directory/bucket');
 }
+// Read-only comparison of original fixture data across actual release binaries.
+async function verifyUpgrade(){
+ const f=JSON.parse(await readFile(file,'utf8'));
+ const login=await getJson('/api/auth/login',{method:'POST',json:{email:f.owner.email,password:f.owner.password}});
+ await dbCheck(f);
+ for(const p of f.projects){
+  assert.equal((await getJson('/api/projects/'+p.id,{token:login.token})).version,1);
+  const media='/api/projects/'+p.id+'/media/'+p.source.slice(8)+'/content';
+  assert.equal(hash(Buffer.from(await (await request(media,{token:login.token})).arrayBuffer())),p.sourceHash);
+  await request(media,{token:f.outsider.token},404);
+  const history=await getJson('/api/projects/'+p.id+'/renders',{token:login.token});
+  assert.equal(history[0].jobId,p.jobId);
+ }
+ console.log('PASS: authenticated legacy project versions, original audio hashes, private media denial, render receipts and billing state each survived actual binary switch');
+}
+// Bounded local HTTP exercise, not a capacity or hardware audio benchmark.
+async function soak(){
+ const f=JSON.parse(await readFile(file,'utf8'));
+ const duration=60_000,begin=performance.now();
+ const paths=['/health/live','/health/ready','/api/projects/'+f.projects[0].id,'/api/projects/'+f.projects[1].id+'/renders'];
+ const measurements=[];
+ await Promise.all(paths.map(async path=>{
+  while(performance.now()-begin<duration){
+   const t=performance.now();
+   const r=await request(path,{token:f.owner.token});
+   const body=await r.json();
+   if(path==='/health/ready')assert.equal(body.ready,true);
+   if(path.includes('/renders'))assert.equal(body[0].jobId,f.projects[1].jobId);
+   if(path==='/api/projects/'+f.projects[0].id)assert.equal(body.version,1);
+   measurements.push(performance.now()-t);
+   await wait(400);
+  }
+ }));
+ measurements.sort((a,b)=>a-b);const quantile=p=>Number(measurements[Math.ceil(measurements.length*p)-1].toFixed(2));
+ assert.ok(measurements.length>=400,'insufficient bounded traffic samples');
+ console.log('PASS: 60-second 4-lane read/health exercise: '+JSON.stringify({requests:measurements.length,unexpectedResponses:0,p50Ms:quantile(.5),p95Ms:quantile(.95),maxMs:quantile(1),durationMs:Math.round(performance.now()-begin)}));
+}
 async function verify(){
  assert.equal(bucket,'sonicwave-acceptance-restored');
  const f=JSON.parse(await readFile(file,'utf8'));const login=await getJson('/api/auth/login',{method:'POST',json:{email:f.owner.email,password:f.owner.password}},200);
@@ -118,16 +155,16 @@ async function verify(){
  if(process.env.SW_ACCEPTANCE_BROWSER==='1'){
   const {chromium}=await import('playwright-core');const browser=await chromium.launch({executablePath:process.env.CHROMIUM_EXECUTABLE,headless:true,args:['--no-sandbox','--disable-dev-shm-usage','--disable-gpu','--no-zygote']});
   try{
-   const page=await browser.newPage({viewport:{width:1440,height:900}});const errors=[];page.on('pageerror',e=>errors.push(e.message));
+   const page=await browser.newPage({viewport:{width:1440,height:900}});const errors=[];page.on('pageerror',e=>errors.push(e.message));page.on('requestfailed',r=>errors.push('requestfailed '+r.url().replace(base.origin,'')+' '+(r.failure()?.errorText||'')));page.on('response',r=>{if(r.status()>=400)errors.push(r.status()+' '+r.url().replace(base.origin,''));});
    await page.goto(new URL('/studio/',base).href);await page.waitForFunction(()=>document.querySelectorAll('.clip').length===8);
    await page.locator('#account').click();await page.getByPlaceholder('you@example.com').fill(f.owner.email);await page.getByPlaceholder('At least 8 characters').fill(f.owner.password);await page.getByRole('button',{name:'Sign in',exact:true}).click();
    const project=page.locator('.project-card').filter({hasText:'Recovery fixture 0'});await project.getByRole('button',{name:'Open',exact:true}).click();
    await page.waitForFunction(()=>document.querySelector('#session-name').value==='Recovery fixture 0'&&document.querySelectorAll('.clip').length===1);
-   await page.locator('#export').click();await page.getByRole('button',{name:'Recent cloud renders'}).click();await page.getByRole('button',{name:'Get WAV link'}).first().click();
+   await page.locator('#export').click();await page.getByRole('button',{name:'Recent cloud renders'}).click();await page.getByRole('button',{name:'Get WAV link'}).first().waitFor({timeout:15000}).catch(async e=>{throw Error('History panel: '+JSON.stringify(await page.locator('#dialog-content').innerText())+' page errors: '+JSON.stringify(errors)+' appLog: '+JSON.stringify((await readFile(join(dir,'..','app.log'),'utf8').catch(()=>'')).slice(-1500)));});await page.getByRole('button',{name:'Get WAV link'}).first().click();
    const a=page.getByRole('link',{name:'Download WAV'});await a.waitFor();const href=await a.getAttribute('href');const audio=Buffer.from(await (await fetch(href,{signal:AbortSignal.timeout(20000)})).arrayBuffer());assert.equal(hash(audio),f.projects[0].outputHash);
    await page.getByRole('region',{name:'Mix quality results'}).waitFor();assert.deepEqual(errors,[]);
    console.log('PASS: actual Chromium cloud sign-in, restored project load, recent render history, fresh WAV link and analysis panel');
   }finally{await browser.close();}
  }
 }
-try{if(mode==='seed')await seed();else if(mode==='snapshot')await snapshot();else if(mode==='restore-storage')await restoreStorage();else if(mode==='verify')await verify();else throw Error('Unknown drill phase');}finally{s3.destroy();}
+try{if(mode==='seed')await seed();else if(mode==='snapshot')await snapshot();else if(mode==='restore-storage')await restoreStorage();else if(mode==='verify')await verify();else if(mode==='verify-upgrade')await verifyUpgrade();else if(mode==='soak')await soak();else throw Error('Unknown drill phase');}finally{s3.destroy();}

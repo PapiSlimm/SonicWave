@@ -30,6 +30,7 @@ PY
 )
 pgport=$portbase; rport=$((portbase+1)); sport=$((portbase+2)); aport=$((portbase+3))
 pgdata="$data/pg"
+root="$PWD"
 cleanup(){
  local rc=$?; set +e
  [[ -z "${app_pid:-}" ]] || { kill "$app_pid" 2>/dev/null; wait "$app_pid" 2>/dev/null; }
@@ -58,7 +59,8 @@ export JWT_SECRET=disposable-local-acceptance-never-production CORS_ORIGINS="htt
 # Test-emulator compatibility only. Does not alter deployed storage policy.
 export AWS_REQUEST_CHECKSUM_CALCULATION=WHEN_REQUIRED AWS_RESPONSE_CHECKSUM_VALIDATION=WHEN_REQUIRED
 start_app(){
- node dist/server.cjs >"$data/app.log" 2>&1 & app_pid=$!
+ local appdir="${1:-$root}"
+ (cd "$appdir"; exec node dist/server.cjs) >"$data/app.log" 2>&1 & app_pid=$!
  for i in $(seq 1 60); do
   if curl -fsS "http://127.0.0.1:$aport/health/ready" >/dev/null 2>&1; then break;fi
   kill -0 "$app_pid" 2>/dev/null || exit 1
@@ -67,14 +69,50 @@ start_app(){
  curl -fsS "http://127.0.0.1:$aport/health/ready"; echo
 }
 stop_app(){ kill "$app_pid";wait "$app_pid";app_pid=""; }
-start_app
 export SONICWAVE_CLOUD_TEST_URL="http://127.0.0.1:$aport"
+export SONICWAVE_PROBE_URL="$SONICWAVE_CLOUD_TEST_URL" SONICWAVE_PROBE_CONFIRM=local-readonly
+export SONICWAVE_RECOVERY_CONFIRM=native-disposable SONICWAVE_RECOVERY_DIR="$data/recovery"
+unset npm_package_version
+
+if [[ -n "${SW_BASELINE_ZIP:-}" ]]; then
+ # Verify specific trusted prior artifact and safe archive entries before running.
+ python3 - "$SW_BASELINE_ZIP" "$data/baseline" "${SW_BASELINE_SHA256:?set SW_BASELINE_SHA256 to the SHA-256 of the exact prior release archive}" <<'PYBASE'
+import hashlib, pathlib, stat, sys, zipfile
+archive=pathlib.Path(sys.argv[1]);target=pathlib.Path(sys.argv[2])
+assert hashlib.sha256(archive.read_bytes()).hexdigest()==sys.argv[3], "Baseline must be the exact prior release archive"
+with zipfile.ZipFile(archive) as z:
+ for entry in z.infolist():
+  p=pathlib.PurePosixPath(entry.filename)
+  assert not p.is_absolute() and ".." not in p.parts and not stat.S_ISLNK(entry.external_attr>>16)
+ z.extractall(target)
+PYBASE
+ ln -s "$root/node_modules" "$data/baseline/node_modules"
+ start_app "$data/baseline"
+ curl -fsS "$SONICWAVE_CLOUD_TEST_URL/" | node -e 'const a=require("node:assert/strict");let s="";process.stdin.on("data",x=>s+=x);process.stdin.on("end",()=>a.equal(JSON.parse(s).version,"1.0.6"));'
+ npm run test:reliability -- seed
+ stop_app
+ start_app
+ npm run test:release-probe
+ npm run test:reliability -- verify-upgrade
+ stop_app
+ start_app "$data/baseline"
+ curl -fsS "$SONICWAVE_CLOUD_TEST_URL/" | node -e 'const a=require("node:assert/strict");let s="";process.stdin.on("data",x=>s+=x);process.stdin.on("end",()=>a.equal(JSON.parse(s).version,"1.0.6"));'
+ npm run test:reliability -- verify-upgrade
+ stop_app
+ start_app
+ npm run test:release-probe
+ npm run test:reliability -- verify-upgrade
+ echo "PASS: verified L100.6 -> L100.7 -> L100.6 -> L100.7 actual binary upgrade/rollback/re-upgrade against same seeded database"
+else
+ start_app
+ npm run test:release-probe
+ npm run test:reliability -- seed
+fi
+# Let the fixed-window auth/jobs counters expire naturally during a bounded
+# read-only exercise before starting the next workflow.
+npm run test:reliability -- soak
 npm run test:cloud-smoke
 NODE_ENV=test SONICWAVE_INTEGRATION_DATABASE_URL="$DATABASE_URL" SONICWAVE_INTEGRATION_REDIS_URL="$REDIS_URL" SONICWAVE_INTEGRATION_REDIS_CONFIRM=disposable npm test
-
-# Full recovery drill. No real provider or existing database is touched.
-export SONICWAVE_RECOVERY_CONFIRM=native-disposable SONICWAVE_RECOVERY_DIR="$data/recovery"
-npm run test:reliability -- seed
 npm run test:reliability -- snapshot
 # Confirm an actual storage outage changes readiness without killing liveness.
 kill "$s3_pid";wait "$s3_pid" || true;s3_pid=""
@@ -103,4 +141,5 @@ export STORAGE_BUCKET=sonicwave-acceptance-restored
 sleep 1
 npm run test:reliability -- restore-storage
 start_app
+npm run test:release-probe
 npm run test:reliability -- verify

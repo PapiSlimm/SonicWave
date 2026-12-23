@@ -17,6 +17,7 @@ export function mountStudio(app: Express, dir = path.join(process.cwd(), "studio
   app.use("/studio", (_req, res, next) => {
     res.setHeader("Content-Security-Policy", STUDIO_CSP);
     res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("X-Frame-Options", "DENY");
     next();
   }, express.static(dir));
 }

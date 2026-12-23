@@ -28,3 +28,5 @@ await s.send(new HeadBucketCommand({Bucket:process.env.STORAGE_BUCKET}));
 JS
 "${compose[@]}" up -d --wait --wait-timeout 150 app
 "${compose[@]}" exec -T -e SONICWAVE_CLOUD_TEST_URL=http://127.0.0.1:8080 -e SONICWAVE_CLOUD_TEST_CONFIRM=disposable app node scripts/cloud-smoke.mjs
+
+"${compose[@]}" exec -T -e SONICWAVE_PROBE_URL=http://127.0.0.1:8080 -e SONICWAVE_PROBE_CONFIRM=local-readonly app node scripts/release-probe.mjs

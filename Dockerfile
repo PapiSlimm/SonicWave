@@ -35,6 +35,6 @@ CMD ["node", "dist/server.cjs"]
 
 # Separate optional test image (disposable acceptance). The final default target remains production.
 FROM runtime AS acceptance
-COPY scripts/cloud-smoke.mjs ./scripts/cloud-smoke.mjs
+COPY scripts/cloud-smoke.mjs scripts/release-probe.mjs ./scripts/
 
 FROM runtime AS production

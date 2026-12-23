@@ -1,13 +1,13 @@
 {
   "name": "sonicwave-prod",
-  "version": "1.0.6",
+  "version": "1.0.7",
   "description": "",
   "main": "index.js",
   "directories": {
     "test": "tests"
   },
   "scripts": {
-    "test": "tsx --test tests/*.test.ts tests/*.test.mjs",
+    "test": "tsx --test --test-reporter=tap tests/*.test.ts tests/*.test.mjs",
     "test:smoke": "tsx --test tests/smoke.test.ts",
     "typecheck": "tsc -p tsconfig.json",
     "migrate": "tsx src/db/migrate.ts",
@@ -16,6 +16,7 @@
     "e2e:studio": "tsx tests/e2e/studio-harness.ts",
     "test:cloud-smoke": "node scripts/cloud-smoke.mjs",
     "test:reliability": "node scripts/reliability-smoke.mjs",
+    "test:release-probe": "node scripts/release-probe.mjs",
     "bench:dsp": "node scripts/bench-dsp.mjs"
   },
   "keywords": [],

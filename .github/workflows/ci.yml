@@ -50,6 +50,9 @@ jobs:
     env:
       DATABASE_URL: postgres://sonicwave:sonicwave@localhost:5432/sonicwave_test
       REDIS_URL:    redis://localhost:6379
+      SONICWAVE_INTEGRATION_DATABASE_URL: postgres://sonicwave:sonicwave@localhost:5432/sonicwave_test
+      SONICWAVE_INTEGRATION_REDIS_URL: redis://localhost:6379
+      SONICWAVE_INTEGRATION_REDIS_CONFIRM: disposable
       NODE_ENV:     test
       # Stripe and Firebase tokens are not needed for unit/smoke tests;
       # integration tests that need them should use secrets.
@@ -63,10 +66,21 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
       - run: npm ci
+      - name: Dependency audit (all dependencies)
+        run: npm audit --audit-level=low
+      - name: Install FFmpeg and test-only embedded PostgreSQL
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg
+          npm install --no-save --no-audit --no-fund embedded-postgres
       - name: Apply migrations
         run: npm run migrate
-      - name: Run tests
-        run: npm test
+      - name: Run tests (no skipped cases)
+        run: |
+          set -o pipefail
+          npm test | tee /tmp/sonicwave-tests.tap
+          grep -Eq "^# skipped 0$" /tmp/sonicwave-tests.tap
+      - name: Static studio checks
+        run: npm run check:studio
 
   build:
     name: Production build
@@ -81,3 +95,13 @@ jobs:
       - run: npm run build
       - name: Verify output
         run: test -f dist/server.cjs && echo "dist/server.cjs exists"
+
+  acceptance:
+    name: Isolated production container acceptance
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      SONICWAVE_CLOUD_TEST_CONFIRM: disposable
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash scripts/disposable-stack.sh

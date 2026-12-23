@@ -49,7 +49,11 @@ export function initCollaborationGateway(io: Server, deps: GatewayDeps): void {
     if (doc) return doc;
     doc = new Y.Doc();
     const persisted = await deps.loadDocUpdate(projectId);
-    if (persisted) Y.applyUpdate(doc, persisted);
+    // New projects store a zero-length update; applying it throws "Unexpected end of array".
+    if (persisted && persisted.byteLength > 0) {
+      try { Y.applyUpdate(doc, persisted); }
+      catch (error) { deps.logger.error({ error, projectId }, "Stored Y.Doc unreadable; starting from an empty collaboration doc"); doc = new Y.Doc(); }
+    }
     docs.set(projectId, doc);
     return doc;
   }
@@ -100,9 +104,17 @@ export function initCollaborationGateway(io: Server, deps: GatewayDeps): void {
     // Only ever join the room the user was authorized for.
     socket.join(projectId);
 
-    // Send the authoritative current state to the newcomer.
-    const doc = await getDoc(projectId);
-    socket.emit("crdt_sync", Y.encodeStateAsUpdate(doc));
+    // Send the authoritative current state to the newcomer. A failure here must
+    // never become an unhandled rejection (that would terminate the whole server).
+    let doc: Y.Doc;
+    try {
+      doc = await getDoc(projectId);
+      socket.emit("crdt_sync", Y.encodeStateAsUpdate(doc));
+    } catch (error) {
+      deps.logger.error({ error, projectId }, "Collaboration sync failed; disconnecting socket");
+      socket.disconnect(true);
+      return;
+    }
 
     socket.on("crdt_update", (update: Uint8Array) => {
       try {
