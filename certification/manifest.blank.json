@@ -1,0 +1,59 @@
+{
+  "schema": "sonicwave-certification-v1",
+  "release": {
+    "service": "SonicWave API",
+    "version": "1.1.0",
+    "migrationDigest": "9f2768a47266dc705f5f1f0f10f64ffe031cf0da930a07e794ebe3c4a535f01c",
+    "bundleSha256": "51b6dfda3d1e241f13ef31db4e360882cc576256bbdc56afc367da21d79aa2ea"
+  },
+  "policy": {
+    "approvedBy": "",
+    "approvedAt": "",
+    "stagingOrigin": "",
+    "devices": [
+      {
+        "id": "windows-primary",
+        "os": "",
+        "browser": "",
+        "interface": "",
+        "driver": "",
+        "path": "acoustic-path",
+        "sampleRate": null,
+        "limits": {
+          "maxMedianMs": null,
+          "maxMarkerSpreadMs": null,
+          "maxRepeatSpreadMs": null,
+          "maxPlacementErrorMs": null,
+          "minPlaybackMinutes": null,
+          "maxUnderruns": null
+        }
+      },
+      {
+        "id": "macos-primary",
+        "os": "",
+        "browser": "",
+        "interface": "",
+        "driver": "",
+        "path": "interface-loopback",
+        "sampleRate": null,
+        "limits": {
+          "maxMedianMs": null,
+          "maxMarkerSpreadMs": null,
+          "maxRepeatSpreadMs": null,
+          "maxPlacementErrorMs": null,
+          "minPlaybackMinutes": null,
+          "maxUnderruns": null
+        }
+      }
+    ]
+  },
+  "staging": null,
+  "hardware": [],
+  "manual": {
+    "hosted-ci-and-container": null,
+    "managed-restore-rollback": null,
+    "stripe-test-contract": null,
+    "minimax-test-contract": null,
+    "independent-security-review": null
+  }
+}

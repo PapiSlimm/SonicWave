@@ -317,7 +317,7 @@ async function main() {
     pingRedis: async () => { await apiRedis.ping(); },
     pingStorage: () => storage.ping(),
     pingWorker: async () => { if (!worker.isRunning()) throw new Error("worker unavailable"); },
-  });
+  }, 1000, 3000, (f) => logger.warn({ component: "readiness", check: f.check, reason: f.reason }, "Readiness check failing"));
   app.get("/health/ready", async (_req, res) => {
     if (stopping) return res.status(503).json({ ready: false, checks: { draining: "fail" } });
     const r = await readiness();

@@ -1,0 +1,123 @@
+{
+  "release": "1.1.0",
+  "scope": "Actual disposable local service tests, headless Chromium, offline synthetic evidence-verifier tests; external certification not executed.",
+  "sourceTests": {
+    "passed": 113,
+    "failed": 0,
+    "skipped": 0,
+    "certificationTestsIncluded": 10
+  },
+  "browserTests": {
+    "passed": 8,
+    "failed": 0,
+    "skipped": 0,
+    "restoredBrowserWorkflowPassed": true
+  },
+  "distinctAcceptanceCasesPassed": 122,
+  "firstReadExercise": {
+    "requests": 588,
+    "unexpectedResponses": 0,
+    "p50Ms": 3.62,
+    "p95Ms": 27,
+    "maxMs": 134.24,
+    "durationMs": 60398
+  },
+  "followupReadExercise": {
+    "requests": 592,
+    "unexpectedResponses": 0,
+    "p50Ms": 3.16,
+    "p95Ms": 16.69,
+    "maxMs": 77.65,
+    "durationMs": 60258
+  },
+  "internalSoftwareLoop": {
+    "rate": 48000,
+    "status": "measured",
+    "markers": 6,
+    "estimate": {
+      "medianMs": 80,
+      "minMs": 80,
+      "maxMs": 80,
+      "spreadMs": 0,
+      "medianAbsoluteDeviationMs": 0
+    },
+    "capture": {
+      "receivedFrames": 300000,
+      "missingFrames": 0,
+      "invalidFrames": 0,
+      "gapFrames": 0
+    },
+    "rawTransferred": true
+  },
+  "offlineDsp": {
+    "frames": 220800,
+    "rate": 48000,
+    "renderMs": 543.3999999994412,
+    "maxDiff": 4.470348358154297e-08,
+    "peak": 0.18557822704315186,
+    "tail": 693.0450653797056,
+    "created": 51,
+    "disposed": 51,
+    "processorErrors": 0
+  },
+  "sustainedPlayback": {
+    "sampleRate": 44100,
+    "wallMs": 30105,
+    "contextMs": 29802.81179138322,
+    "pollSamples": 120,
+    "zeroMeterPolls": 0,
+    "clockStallPolls": 0,
+    "minMeter": 0.08264450562448021,
+    "maxMeter": 0.2010531608383816,
+    "maxPollGapMs": 271,
+    "created": 17,
+    "disposed": 17,
+    "processorErrors": 0,
+    "reportedBaseLatencyMs": 10,
+    "reportedOutputLatencyMs": 32
+  },
+  "recovery": {
+    "objects": 8,
+    "bytes": 13416584,
+    "sha256Verified": true,
+    "binarySwitchPassed": true,
+    "storageOutageReadiness": 503,
+    "storageOutageLiveness": 200,
+    "restoredBrowserWorkflowPassed": true
+  },
+  "dependencyAudit": {
+    "knownFindings": 0
+  },
+  "draftManifestReview": {
+    "schema": "sonicwave-certification-review-v1",
+    "release": {
+      "service": "SonicWave API",
+      "version": "1.1.0",
+      "migrationDigest": "34449f2e2c84d6cd6672bf772806679eb9899337640fbfe06bcc83e21bbd7efd",
+      "bundleSha256": "a66b750c180c4719e6fc5343a38ee14e1f9ca2ae3299c4227403f38ba440c6d3"
+    },
+    "gates": [
+      {
+        "gate": "approved-policy",
+        "status": "blocked",
+        "detail": "owner policy approval and timestamp required"
+      }
+    ],
+    "status": "not-ready",
+    "productionApproved": false,
+    "limitations": "Checks file integrity, selected numerical consistency, and declared review records only. Does not authenticate people, prove hardware origin, independently verify attached manual evidence, or authorize deployment."
+  },
+  "stagingCollectorGuards": {
+    "unapprovedExit": 1,
+    "loopbackEvidenceExit": 1
+  },
+  "externalEvidence": {
+    "physicalDevices": false,
+    "managedStaging": false,
+    "hostedCI": false,
+    "managedRestore": false,
+    "realProviderContracts": false,
+    "independentSecurityReview": false
+  },
+  "limitations": "Software loopback and sampled headless meter/clock tests are not physical latency or real device underrun measurements. Complete manifest fixture is synthetic; no real complete manifest or certification authority. No deploy."
+}

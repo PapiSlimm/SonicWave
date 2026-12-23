@@ -28,13 +28,19 @@ async function bounded(fn:()=>Promise<void>,timeoutMs:number) {
   try { await Promise.race([Promise.resolve().then(fn),new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(new Error("dependency timeout")),timeoutMs);})]); }
   finally { if(timer)clearTimeout(timer); }
 }
-export async function checkReady(deps: HealthDeps, timeoutMs=3000): Promise<ReadyResult> {
+/** Safe, secret-free description of a probe failure (error name/code/HTTP status only; never the message). */
+export function describeProbeFailure(error:unknown):string{
+  const e=error as {name?:unknown;code?:unknown;Code?:unknown;$metadata?:{httpStatusCode?:unknown}}|null;
+  const part=(v:unknown)=>typeof v==="string"||typeof v==="number"?String(v).replace(/[^A-Za-z0-9_.:-]/g,"").slice(0,60):"";
+  return [part(e?.name),part(e?.code??e?.Code),part(e?.$metadata?.httpStatusCode)].filter(Boolean).join("/")||"unknown";
+}
+export async function checkReady(deps: HealthDeps, timeoutMs=3000, onFail?:(name:string,reason:string)=>void): Promise<ReadyResult> {
   const checks: Record<string, "ok" | "fail"> = {};
 
   const probes:Record<string,()=>Promise<void>>={database:deps.pingDb,redis:deps.pingRedis};
   if(deps.pingStorage)probes.storage=deps.pingStorage;
   if(deps.pingWorker)probes.worker=deps.pingWorker;
-  await Promise.all(Object.entries(probes).map(async([name,fn])=>{try{await bounded(fn,timeoutMs);checks[name]="ok";}catch{checks[name]="fail";}}));
+  await Promise.all(Object.entries(probes).map(async([name,fn])=>{try{await bounded(fn,timeoutMs);checks[name]="ok";}catch(error){checks[name]="fail";try{onFail?.(name,describeProbeFailure(error));}catch{/* logging must never affect readiness */}}}));
 
   const ready = Object.values(checks).every((v) => v === "ok");
   return { status: ready ? 200 : 503, body: { ready, checks } };
@@ -47,10 +53,12 @@ export function checkLive(): { status: number; body: { alive: true } } {
 
 /** Coalesce simultaneous load-balancer probes and briefly cache both success and
  * failure to avoid multiplying storage requests during a dependency incident. */
-export function createReadinessProbe(deps:HealthDeps,ttlMs=1000,timeoutMs=3000){
+export function createReadinessProbe(deps:HealthDeps,ttlMs=1000,timeoutMs=3000,log?:(fields:{check:string;reason:string})=>void,logEveryMs=30000){
+ const lastLogged=new Map<string,number>();
+ const onFail=log?(check:string,reason:string)=>{const now=Date.now();const key=`${check}:${reason}`;if(now-(lastLogged.get(key)??0)<logEveryMs)return;lastLogged.set(key,now);log({check,reason});}:undefined;
  let cached:ReadyResult|undefined,expires=0,flight:Promise<ReadyResult>|undefined;
  return ()=>{if(cached&&Date.now()<expires)return Promise.resolve(cached);if(flight)return flight;
-  flight=checkReady(deps,timeoutMs).then(value=>{cached=value;expires=Date.now()+ttlMs;return value;}).finally(()=>{flight=undefined;});
+  flight=checkReady(deps,timeoutMs,onFail).then(value=>{cached=value;expires=Date.now()+ttlMs;return value;}).finally(()=>{flight=undefined;});
   return flight;
  };
 }

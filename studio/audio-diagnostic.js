@@ -1,7 +1,7 @@
 // Local-only, bounded loopback marker generator and correlation analysis.
 // The timebase is one AudioContext. This measures the selected loop's
 // round-trip path, not an isolated driver latency or MediaRecorder offset.
-export const DIAGNOSTIC_VERSION='1.0.9';
+export const DIAGNOSTIC_VERSION='1.1.0';
 export function diagnosticPlan(rate){
  if(!Number.isInteger(rate)||rate<8000||rate>192000)throw Error('Unsupported diagnostic sample rate');
  const markerFrames=Math.round(rate*.032),frames=Math.ceil(rate*6.25);

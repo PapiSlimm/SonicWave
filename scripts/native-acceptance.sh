@@ -88,7 +88,7 @@ with zipfile.ZipFile(archive) as z:
 PYBASE
  ln -s "$root/node_modules" "$data/baseline/node_modules"
  start_app "$data/baseline"
- curl -fsS "$SONICWAVE_CLOUD_TEST_URL/" | node -e 'const a=require("node:assert/strict");let s="";process.stdin.on("data",x=>s+=x);process.stdin.on("end",()=>a.equal(JSON.parse(s).version,"1.0.8"));'
+ curl -fsS "$SONICWAVE_CLOUD_TEST_URL/" | node -e 'const a=require("node:assert/strict");let s="";process.stdin.on("data",x=>s+=x);process.stdin.on("end",()=>a.equal(JSON.parse(s).version,"1.0.9"));'
  npm run test:reliability -- seed
  stop_app
  start_app
@@ -96,13 +96,13 @@ PYBASE
  npm run test:reliability -- verify-upgrade
  stop_app
  start_app "$data/baseline"
- curl -fsS "$SONICWAVE_CLOUD_TEST_URL/" | node -e 'const a=require("node:assert/strict");let s="";process.stdin.on("data",x=>s+=x);process.stdin.on("end",()=>a.equal(JSON.parse(s).version,"1.0.8"));'
+ curl -fsS "$SONICWAVE_CLOUD_TEST_URL/" | node -e 'const a=require("node:assert/strict");let s="";process.stdin.on("data",x=>s+=x);process.stdin.on("end",()=>a.equal(JSON.parse(s).version,"1.0.9"));'
  npm run test:reliability -- verify-upgrade
  stop_app
  start_app
  npm run test:release-probe
  npm run test:reliability -- verify-upgrade
- echo "PASS: verified L100.8 -> L100.9 -> L100.8 -> L100.9 actual binary upgrade/rollback/re-upgrade against same seeded database"
+ echo "PASS: verified L100.9 -> L101.0 -> L100.9 -> L101.0 actual binary upgrade/rollback/re-upgrade against same seeded database"
 else
  start_app
  npm run test:release-probe
