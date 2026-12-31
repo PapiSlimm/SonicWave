@@ -8,6 +8,7 @@
  *
  * A link with either value missing is off. Messages carry types and counts, never a name or email.
  */
+import { claimFounderSeat } from "../billing/founders.js";
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { Router, type Request, type Response } from "express";
 import jwt from "jsonwebtoken";
@@ -127,6 +128,7 @@ export function createLinkRoutes({ db, jwtSecret, logger, claimOnce, env = proce
            ON CONFLICT DO NOTHING RETURNING id, email, display_name`, [email, name, c.sub]);
         user = rows[0] ?? await find(); // a second tab may have created it first
         if (!user) return res.status(409).json({ error: HANDOFF_ERRORS.link });
+        if (rows[0]) await claimFounderSeat(db, user.id).catch(() => false);
         if (rows[0]) notifyEcosystem(logger, "sonicwave.member.joined", { via: "sonicstream" }, env);
       }
       const token = jwt.sign({ uid: user.id, email: user.email }, jwtSecret, { expiresIn: "7d" });
