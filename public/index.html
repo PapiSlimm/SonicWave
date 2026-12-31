@@ -275,17 +275,6 @@ button { font: inherit; cursor: pointer; }
 .sign .brand-lg sup { font-family: var(--body); font-weight: 500; font-size: .35em; margin-left: -4px; align-self: flex-start; margin-top: 4px; letter-spacing: 0; }
 .sign span.sm { letter-spacing: .3em; font-size: .72rem; font-weight: 500; text-transform: uppercase; color: var(--navy); }
 .signup { display: flex; flex-direction: column; gap: 12px; }
-.pill-form { display: flex; flex-direction: column; gap: 12px; }
-.field { display: flex; flex-direction: column; gap: 6px; }
-.field input { height: 54px; border-radius: 999px; border: 1.5px solid #CBD6F2; background: #fff; padding: 0 24px; font: inherit; font-size: 1rem; color: var(--ink); }
-.field input::placeholder { color: var(--ink-3); }
-.field input:focus { outline: none; border-color: var(--blue); box-shadow: 0 0 0 4px rgba(43,107,255,.18); }
-.pill-form .btn-pill { height: 62px; font-size: 1.12rem; letter-spacing: .04em; text-transform: uppercase; width: 100%; }
-.pill-form .btn-pill[disabled] { opacity: .7; cursor: progress; }
-.status { min-height: 1.4em; font-size: .92rem; font-weight: 500; }
-.status.ok { color: #15803D; }
-.status.err { color: #B42318; }
-.status a { text-decoration: underline; }
 .proof { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px 26px; font-size: .82rem; color: var(--ink-2); margin-top: 6px; }
 .proof span { display: inline-flex; align-items: center; gap: 8px; }
 .proof svg { width: 16px; height: 16px; color: var(--navy); }
@@ -386,7 +375,7 @@ footer { border-top: 1px solid var(--line); padding: 22px 0 calc(26px + env(safe
       <li><a href="#workflow">Workflow</a></li>
       <li><a href="#ecosystem">V12 Ecosystem</a></li>
     </ul>
-    <a class="btn-pill sm" href="https://sonicwave-wg5l.onrender.com/studio/">Start creating</a>
+    <a class="btn-pill sm" href="https://sonicwave-wg5l.onrender.com/studio/#signup">Start creating</a>
   </div>
 </header>
 
@@ -595,18 +584,9 @@ footer { border-top: 1px solid var(--line); padding: 22px 0 calc(26px + env(safe
     </div>
     <div class="signup">
       <h2 class="sr" id="cta-title">Start creating today</h2>
-      <p style="margin:0 0 18px"><a class="btn-pill" href="https://sonicwave-wg5l.onrender.com/studio/">Open the Studio</a></p>
-      <p style="margin:0 0 10px">Want launch news by email?</p>
-      <form class="pill-form" id="signupForm" novalidate>
-        <div class="field">
-          <label class="sr" for="email">Email address</label>
-          <input id="email" name="email" type="email" inputmode="email" autocomplete="email" placeholder="Your email address" required>
-        </div>
-        <button class="btn-pill" type="submit" id="signupBtn">Keep me posted
-          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 10h13M11 4l6 6-6 6"/></svg>
-        </button>
-        <p class="status" id="signupStatus" role="status" aria-live="polite"></p>
-      </form>
+      <p style="margin:0 0 18px">Create your account and start now. The first 200 members use SonicWave free.</p>
+      <p style="margin:0 0 18px"><a class="btn-pill" href="https://sonicwave-wg5l.onrender.com/studio/#signup">Create your free account</a></p>
+      <p style="margin:0 0 10px"><a href="https://sonicwave-wg5l.onrender.com/studio/#signin" style="text-decoration:underline">I already have an account</a></p>
       <div class="proof">
         <span><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7h14v9H3zM7 7V4h6v3"/></svg>Studio tools</span>
         <span><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="3"/><circle cx="14" cy="8" r="2.4"/><path d="M2 16c0-3 2.4-5 5-5s5 2 5 5M13 12c3 0 5 1.6 5 4"/></svg>Creators</span>
@@ -672,33 +652,6 @@ footer { border-top: 1px solid var(--line); padding: 22px 0 calc(26px + env(safe
   fit();
   window.addEventListener('resize', fit);
   if (window.ResizeObserver) new ResizeObserver(fit).observe(wrap);
-
-  /* ── early-access signup ── */
-  var API = 'https://sonicwave-wg5l.onrender.com';
-  var form = document.getElementById('signupForm'), btn = document.getElementById('signupBtn');
-  var status = document.getElementById('signupStatus'), email = document.getElementById('email');
-  function say(cls, html) { status.className = 'status ' + cls; status.innerHTML = html; }
-  form.addEventListener('submit', function (e) {
-    e.preventDefault();
-    var v = (email.value || '').trim();
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v)) { say('err', 'Enter a valid email address.'); email.focus(); return; }
-    btn.disabled = true; say('', 'Saving your spot…');
-    var ctl = ('AbortController' in window) ? new AbortController() : null;
-    var timer = setTimeout(function () { if (ctl) ctl.abort(); }, 9000);
-    fetch(API + '/api/v1/waitlist', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: v, source: 'launch-page' }),
-      signal: ctl ? ctl.signal : undefined
-    }).then(function (res) {
-      clearTimeout(timer);
-      if (!res.ok) throw new Error('HTTP ' + res.status);
-      form.reset(); say('ok', 'You’re on the list. We’ll email you when your spot opens.');
-    }).catch(function () {
-      clearTimeout(timer);
-      say('err', 'We couldn’t save that just now. Email <a href="mailto:hello@v12sonicwave.com?subject=SonicWave%20early%20access&body=Add%20' + encodeURIComponent(v) + '%20to%20the%20list.">hello@v12sonicwave.com</a> and we’ll add you.');
-    }).then(function () { btn.disabled = false; });
-  });
 })();
 </script>
 </body>

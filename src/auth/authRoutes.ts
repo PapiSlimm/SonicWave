@@ -9,6 +9,7 @@ import { Router, type Request, type Response } from "express";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import type { Db } from "../db/pg.js";
+import { claimFounderSeat } from "../billing/founders.js";
 import type { logger as _logger } from "../lib/logger.js";
 
 export interface AuthRoutesDeps {
@@ -71,7 +72,9 @@ export function createAuthRoutes({ db, jwtSecret, logger, onRegistered }: AuthRo
 
       logger.info({ uid: user.id }, "auth: new user registered");
       onRegistered?.();
-      return res.status(201).json({ token, user: { id: user.id, email: user.email, displayName: user.display_name } });
+      // The account is already saved, so a failure here must not turn into a failed sign-up.
+      const founder = await claimFounderSeat(db, user.id).catch((err: any) => { logger.error({ err: err?.message }, "founder seat failed"); return false; });
+      return res.status(201).json({ token, founder, user: { id: user.id, email: user.email, displayName: user.display_name } });
     } catch (err: any) {
       // Unique index users_email_lower_uidx: a concurrent duplicate registration.
       if (err?.code === "23505") return res.status(409).json({ error: "email_already_registered" });
