@@ -26,6 +26,7 @@
 import { Router, type Request, type Response } from "express";
 import { randomUUID } from "crypto";
 import { PLAN_LIMITS, type Plan } from "../billing/webhookHandler.js";
+import { appendAiTrack } from "./timeline.js";
 import { reserveAiQuota, settleAiQuota, type WithTx } from "./quota.js";
 
 export interface MusicGenDeps {
@@ -185,39 +186,7 @@ export function createMusicGen(deps: MusicGenDeps): Router {
 
     if (projectId) {
       try {
-        // Append the clip to the DAW timeline. Optimistic concurrency: the UPDATE
-        // only succeeds if nobody else bumped the version in between; on conflict
-        // we re-read and retry, so a concurrent edit is never overwritten.
-        // Clip schema = what the render pipeline reads (startTime in SECONDS, src
-        // = /api/ai/audio/<id>, track gainDb). `startMs` / `volume` are kept for
-        // existing UI code and are understood by audio/projectMix.ts.
-        for (let attempt = 0; attempt < 5 && !addedToProject; attempt++) {
-          const { rows } = await deps.db.query<{ state: any; version: number }>(
-            "SELECT state, version FROM project_states WHERE project_id = $1", [projectId]
-          );
-          const cur = rows[0];
-          if (!cur) break;
-          const state = cur.state || { tracks: [] };
-          if (!Array.isArray(state.tracks)) state.tracks = [];
-          state.tracks.push({
-            id: `ai_${id}`,
-            name: title,
-            type: "audio",
-            source: "ai-generated",
-            src: audioUrl,
-            durationMs,
-            volume: 1,
-            gainDb: 0,
-            muted: false,
-            clips: [{ id: `clip_${id}`, src: audioUrl, startTime: 0, startMs: 0, offsetMs: 0, durationMs, ...(durationMs !== null ? { durationSec: durationMs / 1000 } : {}) }],
-          });
-          const upd = await deps.db.query(
-            `UPDATE project_states SET state = $1::jsonb, version = version + 1, updated_at = now()
-              WHERE project_id = $2 AND version = $3 RETURNING version`,
-            [JSON.stringify(state), projectId, cur.version]
-          );
-          addedToProject = upd.rows.length > 0;
-        }
+        addedToProject = await appendAiTrack(deps.db.query.bind(deps.db), projectId, { id, title, audioUrl, durationMs });
       } catch (e: any) {
         deps.logger.error({ err: e?.message }, "timeline append failed (track still saved)");
       }

@@ -31,6 +31,8 @@ const RAW = z.object({
 
   // MiniMax AI music generation key (not Google/Gemini)
   MINIMAX_API_KEY: z.string().min(1).optional(),
+  // fal.ai key for ACE-Step pay-per-song music. Absent = the feature is off.
+  FAL_KEY: z.string().min(1).optional(),
 
   // ── S3-compatible object storage ─────────────────────────────────────────
   // Required in production. Works with AWS S3, Cloudflare R2, MinIO, etc.
@@ -62,6 +64,7 @@ export interface AppConfig {
   jwtSecret?: string;
   // AI music generation (MiniMax, not Google/Gemini)
   minimaxApiKey?: string;
+  falKey?: string;
   // Storage
   storageBucket?: string;
   awsRegion?: string;
@@ -116,6 +119,7 @@ export function loadConfig(env: Record<string, string | undefined>): AppConfig {
     stripeSecretKey: e.STRIPE_SECRET_KEY,
     stripeWebhookSecret: e.STRIPE_WEBHOOK_SECRET,
     minimaxApiKey: e.MINIMAX_API_KEY,
+    falKey: e.FAL_KEY,
     storageBucket: e.STORAGE_BUCKET,
     awsRegion: e.AWS_REGION,
     awsAccessKeyId: e.AWS_ACCESS_KEY_ID,

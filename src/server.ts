@@ -30,6 +30,8 @@ import { createS3StorageFromEnv } from "./storage/s3.ts";
 import { createFeedIntake } from "./ecosystem/v12-feed-intake.ts";
 import { createLinkRoutes, logEcosystemCheck, notifyEcosystem } from "./ecosystem/links.ts";
 import { createMusicGen } from "./ai/musicGen.ts";
+import { createAceStep } from "./ai/aceStep.ts";
+import { makeCreditStore } from "./billing/aiCredits.ts";
 import { makeJwtVerify } from "./middleware/auth.ts";
 import { createAuthRoutes } from "./auth/authRoutes.ts";
 import { checkMail } from "./auth/mail.ts";
@@ -133,6 +135,7 @@ async function main() {
         ...store,
         // Exact price-ID -> plan map. Unknown price => null => handler throws => Stripe retries.
         planForPrice: (priceId, nickname) => defaultPlanForPrice(priceId, nickname),
+        credits: makeCreditStore((fn) => withTransaction(db, (tx) => fn(tx.query.bind(tx)))),
         logger,
       });
       if (!result.duplicate && event.type === "customer.subscription.created" && result.action?.startsWith("entitlement:") && result.action !== "entitlement:FREE") {
@@ -162,6 +165,7 @@ async function main() {
   app.use("/api/upload",        limit("upload",      60,   30));
   app.use("/api/jobs",          limit("jobs",        60,   30));
   app.use("/api/billing/create-checkout", limit("checkout", 60, 10));
+  app.use("/api/billing/ai-credits", limit("ai-credits", 60, 10));
   app.use("/api/v1/waitlist",   limit("waitlist",    60,   10));
 
   // ── Launch-page waitlist (public, idempotent per email) ─────────────────────
@@ -257,6 +261,19 @@ async function main() {
       const p = ent?.plan ?? "FREE";
       return p as import("./billing/webhookHandler.ts").Plan;
     },
+  }));
+
+  // ── Pay-per-song AI music (ACE-Step, L103.0) — off until FAL_KEY is set ─────
+  app.use(createAceStep({
+    db, verifyToken, logger, stripe,
+    getProjectOwner: authz.getProjectOwner,
+    isCollaborator:  authz.isCollaborator,
+    onProjectChanged: (pid) => { ioRef?.to(pid).emit("project_saved", {}); },
+    withTx: (fn) => withTransaction(db, (tx) => fn(tx.query.bind(tx))),
+    paymentsReady: !!config.stripeWebhookSecret,
+    corsOrigins: config.corsOrigins,
+    falKey: config.falKey,
+    minimaxReady: !!(config.minimaxApiKey && config.minimaxApiKey !== "PENDING"),
   }));
 
   // ── Socket.IO ───────────────────────────────────────────────────────────────
@@ -363,6 +380,7 @@ async function main() {
       auth:     "self-hosted JWT (no Firebase)",
       stripe:   !!stripe,
       minimax:  !!(config.minimaxApiKey && config.minimaxApiKey !== "PENDING"),
+      aceStep:  !!(config.falKey && config.falKey !== "PENDING"),
       storage:  "s3-compatible",
       corsOrigins: config.corsOrigins,
     }, "Service ready");

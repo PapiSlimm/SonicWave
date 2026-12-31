@@ -25,6 +25,9 @@ export class Api{
  upload(id,file){return this.request('/api/upload',{method:'POST',body:file,headers:{'Content-Type':file.type||'audio/wav','X-Project-Id':id,'X-File-Name':file.name||'audio.wav'}});}
  audio(id,key){const m=/^uploads\/([^/]+)\/([^/]+)$/.exec(key);if(m)return this.request('/api/projects/'+encodeURIComponent(id)+'/media/'+encodeURIComponent(m[1])+'/'+encodeURIComponent(m[2])+'/content',{raw:true});if(/^\/api\/ai\/audio\/[0-9a-f-]{36}$/i.test(key))return this.request(key,{raw:true});throw Error('Legacy media reference must be re-imported');}
  generate(id,style,lyrics,instrumental){return this.request('/api/ai/generate-track',{method:'POST',json:{projectId:id,style,lyrics,instrumental}});}
+ aiOptions(){return this.request('/api/ai/options');}
+ generateAce(id,body){return this.request('/api/ai/ace/generate',{method:'POST',json:{projectId:id,...body}});}
+ buyCredit(amountCents){return this.request('/api/billing/ai-credits',{method:'POST',json:{amountCents}});}
  collaborators(id){return this.request('/api/projects/'+encodeURIComponent(id)+'/collaborators');}
  grant(id,email){return this.request('/api/projects/'+encodeURIComponent(id)+'/collaborators',{method:'POST',json:{email}});}
  revoke(id,uid){return this.request('/api/projects/'+encodeURIComponent(id)+'/collaborators/'+encodeURIComponent(uid),{method:'DELETE'});}

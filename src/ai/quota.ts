@@ -31,6 +31,7 @@ export async function reserveAiQuota(
         `SELECT COUNT(*)::text AS cnt
            FROM ai_generation_usage
           WHERE user_id = $1
+            AND provider = 'minimax'
             AND created_at >= date_trunc('month', now())
             AND (status = 'success'
                  OR (status = 'pending' AND created_at > now() - make_interval(mins => $2::int)))`,

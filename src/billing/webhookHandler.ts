@@ -17,6 +17,7 @@ import type { LogObj } from "../lib/logger.js";
 
 import type { Plan } from "./plans.js";
 import { planForPriceId } from "./plans.js";
+import type { CreditStore } from "./aiCredits.js";
 export type { Plan } from "./plans.js";
 export { PLAN_LIMITS } from "./plans.js";
 
@@ -44,6 +45,8 @@ export interface WebhookDeps {
    * payer to FREE.
    */
   planForPrice: (priceId: string, nickname?: string) => Plan | null;
+  /** Prepaid AI credit (L103.0). */
+  credits?: CreditStore;
   logger: { info: (o: LogObj, m?: string) => void; warn: (o: LogObj, m?: string) => void };
 }
 
@@ -81,8 +84,19 @@ export async function handleStripeEvent(event: StripeEventLike, deps: WebhookDep
   let action: string | undefined;
 
   switch (event.type) {
-    case "checkout.session.completed": {
+    case "checkout.session.completed":
+    case "checkout.session.async_payment_succeeded": {
       const s = event.data.object;
+      // AI credit pack: a one-time payment. It never touches the member's plan or customer link.
+      if (s.metadata?.app === "sonicwave" && s.metadata?.kind === "ai_credits") {
+        if (s.payment_status !== "paid") { action = "credit_awaiting_payment"; break; }
+        if (!deps.credits || !s.metadata.uid || s.currency !== "usd") throw new Error("credit_purchase_not_recordable");
+        await deps.credits.purchase({ sessionId: String(s.id), uid: String(s.metadata.uid), amountCents: s.amount_total,
+          paymentIntent: s.payment_intent ? String(s.payment_intent) : null });
+        action = "credit_added";
+        break;
+      }
+      if (event.type !== "checkout.session.completed") { action = "ignored"; break; }
       const uid = await deps.resolveUid({ customerId: s.customer, clientReferenceId: s.client_reference_id });
       if (uid && s.customer && deps.linkCustomer) {
         // Persist customer <-> uid NOW. Without this, every later subscription
@@ -138,6 +152,14 @@ export async function handleStripeEvent(event: StripeEventLike, deps: WebhookDep
         });
         action = "entitlement:FREE";
       }
+      break;
+    }
+    case "charge.refunded": {
+      // Money returned in Stripe takes the matching credit back. Other apps' charges match nothing.
+      const c = event.data.object;
+      const mine = c.payment_intent && deps.credits
+        ? await deps.credits.reverse({ paymentIntent: String(c.payment_intent), refundedCents: c.amount_refunded }) : false;
+      action = mine ? "credit_reversed" : "not_ours";
       break;
     }
     default:
