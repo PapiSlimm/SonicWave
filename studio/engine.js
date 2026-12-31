@@ -1,4 +1,4 @@
-import {usesDSP,effectTail,activeDSPTracks,assertDSPBudget} from './dsp.js';
+import {usesDSP,effectTail,activeDSPTracks,activeDSPBuses,assertDSPBudget} from './dsp.js';
 import {dbGain,projectLength,schedulePlan,clamp,activeTracks} from './model.js';
 export function wavBytes(buffer){
  const channels=Math.min(2,buffer.numberOfChannels),frames=buffer.length,bits=16,dataLength=frames*channels*2;
@@ -9,9 +9,10 @@ export function wavBytes(buffer){
 }
 // Mix buses: stereo gain stages wired bus -> parent bus -> master. Shared by the plain and the
 // effects graph, so a bus behaves the same with and without effects on its tracks.
-function busGraph(ctx,state,master){
- const nodes=new Map();
- for(const b of state.buses||[]){const g=ctx.createGain();g.channelCount=2;g.channelCountMode='explicit';g.channelInterpretation='speakers';g.gain.value=b.muted?0:dbGain(b.gainDb);nodes.set(b.id,g);}
+function busGraph(ctx,state,master,processor){
+ // With `processor`, a bus that has effects or automation is one worklet: its rack, then its own gain.
+ const nodes=new Map(),racks=new Set(processor?activeDSPBuses(state):[]);
+ for(const b of state.buses||[]){if(racks.has(b)){nodes.set(b.id,processor(b));continue;}const g=ctx.createGain();g.channelCount=2;g.channelCountMode='explicit';g.channelInterpretation='speakers';g.gain.value=b.muted?0:dbGain(b.gainDb);nodes.set(b.id,g);}
  for(const b of state.buses||[])nodes.get(b.id).connect(nodes.get(b.targetBusId)||master);
  return nodes;
 }
@@ -59,7 +60,7 @@ function advancedGraph(ctx,state,destination,anchor,pos,onError){
   nodes.push(n);n.onprocessorerror=()=>{failed.add(n);n.port.close();onError?.(Error('Audio DSP processor failed'));};return n;
  };
  try{
-  const master=node(state.masterEffects,state.masterAutomation,state.masterGainDb,0,true);master.connect(destination);busNodes=busGraph(ctx,state,master);
+  const master=node(state.masterEffects,state.masterAutomation,state.masterGainDb,0,true);master.connect(destination);busNodes=busGraph(ctx,state,master,b=>node(b.effects,b.automation,b.gainDb,0));
   for(const t of activeDSPTracks(state)){
    const input=ctx.createGain();inputs.push(input);input.channelCount=2;input.channelCountMode='explicit';input.channelInterpretation='speakers';const fx=node(t.effects,t.automation,t.gainDb,t.pan);input.connect(fx);fx.connect(busNodes.get(t.busId)||master);tracks.set(t.id,{input,fx});
   }

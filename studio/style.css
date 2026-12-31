@@ -26,3 +26,4 @@ dialog.stats-dialog{width:min(720px,94vw);max-height:92vh}.stats-box{display:gri
 @media(max-width:850px){.layout-select{display:none}}
 @media(max-width:380px){.transport-metric input{width:50px}}
 .form-grid[hidden],.form-grid label[hidden]{display:none}.form-grid input[type=number],.form-grid select{padding:8px;background:#101622;color:#e5ebf4;border:1px solid #394456;border-radius:6px}
+.channel.bus{background:#1b1f33}.channel.bus .pan-wrap small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%}.bus-row .fx-active{color:#92f5db;border-color:#50a58f}

@@ -9,14 +9,15 @@ export const id=()=>crypto.randomUUID();
 export const newTrack=(name='Audio track',index=0)=>({id:id(),name,color:COLORS[index%COLORS.length],gainDb:0,pan:0,muted:false,solo:false,clips:[]});
 export function blank(name='Untitled session'){return {name,bpm:120,masterGainDb:-3,sampleRate:48000,tracks:[]};}
 const isObj=v=>v!==null&&typeof v==='object'&&!Array.isArray(v);
-// Mix buses (schema v2, optional): {id,name,gainDb,muted,targetBusId?}. Anything invalid is dropped, never repaired into a different mix.
+// Mix buses (schema v2, optional): {id,name,gainDb,muted,targetBusId?,effects?,automation?}. Anything invalid is dropped, never repaired into a different mix.
 export function normalizeBuses(raw){
  if(!Array.isArray(raw))return [];
  const seen=new Set(),out=[];
  for(const b of raw.filter(isObj)){
   if(out.length>=MAX_BUSES)break;
   const busId=typeof b.id==='string'&&isBusId(b.id)?b.id:null;if(!busId||seen.has(busId))continue;seen.add(busId);
-  out.push({id:busId,name:String(b.name||'Bus '+(out.length+1)).slice(0,60),gainDb:bounded(b.gainDb,0,-96,18),muted:!!b.muted,...(typeof b.targetBusId==='string'?{targetBusId:b.targetBusId}:{})});
+  out.push({id:busId,name:String(b.name||'Bus '+(out.length+1)).slice(0,60),gainDb:bounded(b.gainDb,0,-96,18),muted:!!b.muted,...(typeof b.targetBusId==='string'?{targetBusId:b.targetBusId}:{}),
+   ...(b.effects!==undefined?{effects:validateEffects(b.effects)}:{}),...(b.automation!==undefined?{automation:validateAutomation(b.automation)}:{})});
  }
  for(const b of out)if(b.targetBusId!==undefined&&!seen.has(b.targetBusId))delete b.targetBusId;
  try{validateRouting(out);}catch{for(const b of out)delete b.targetBusId;} // cycle or too deep: fall back to flat routing

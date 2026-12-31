@@ -14,7 +14,7 @@ export function validateBackupState(raw){
  if(raw.masterEffects!==undefined)validateEffects(raw.masterEffects,true);if(raw.masterAutomation!==undefined)validateAutomation(raw.masterAutomation);
  if(raw.buses!==undefined){
   if(!Array.isArray(raw.buses)||raw.buses.length>MAX_BUSES)fail('Invalid backup buses');
-  for(const b of raw.buses)if(!b||!isBusId(b.id)||!text(b.name,60)||!num(b.gainDb,-96,18)||typeof b.muted!=='boolean'||(b.targetBusId!==undefined&&typeof b.targetBusId!=='string'))fail('Invalid backup bus');
+  for(const b of raw.buses)if(!b||!isBusId(b.id)||!text(b.name,60)||!num(b.gainDb,-96,18)||typeof b.muted!=='boolean'||(b.targetBusId!==undefined&&typeof b.targetBusId!=='string'))fail('Invalid backup bus');else{if(b.effects!==undefined)validateEffects(b.effects);if(b.automation!==undefined)validateAutomation(b.automation);}
   try{validateRouting(raw.buses,raw.tracks);}catch{fail('Invalid backup routing');}
  }else if(raw.tracks.some(t=>t&&t.busId!==undefined))fail('Invalid backup routing');
  const tids=new Set(),cids=new Set(),patterns=new Map();let total=0,notes=0,seconds=0,work=0;

@@ -69,22 +69,24 @@ export function validateRouting(buses, tracks = []) {
 }
 
 /**
- * Total linear gain between a source routed to `busId` and the master input: the product of every
- * bus gain on the way, 0 if any bus on the way is muted. Buses are pure linear gain stages, so
- * scaling each processed track by this value and summing equals summing bus by bus. Used by the
- * server's effects render; the browser builds the same chain from gain nodes. Fails closed on
- * invalid routing.
+ * Where a signal routed to `busId` is next processed. A "stage" is a bus with its own effects or
+ * automation, or the master; every other bus is a pure linear gain. Returns the stage that receives
+ * the signal and the gain on the way there (0 if a bus on the way is muted), so a renderer only
+ * needs one running sum per stage. `after(id)` answers the same for the output of stage `id`.
+ * Fails closed on invalid routing.
  * @param {{id:string,gainDb?:number,muted?:boolean,targetBusId?:string}[]} buses
- * @returns {(busId?:string)=>number}
+ * @param {{id?:string,busId?:string}[]} tracks
+ * @param {(bus:any)=>boolean} isStage
  */
-export function busPathGains(buses = [], tracks = []) {
-  const { order } = validateRouting(buses, tracks), byId = new Map(buses.map((b) => [b.id, b])), total = new Map([[MASTER, 1]]);
+export function stageRoutes(buses = [], tracks = [], isStage = () => false) {
+  const { order } = validateRouting(buses, tracks), byId = new Map(buses.map((b) => [b.id, b])), into = new Map([[MASTER, { stage: MASTER, gain: 1 }]]);
+  const target = (b) => b.targetBusId ?? MASTER;
   for (const id of [...order].reverse()) {
     if (id === MASTER) continue;
-    const b = byId.get(id);
-    total.set(id, b.muted ? 0 : 10 ** ((b.gainDb ?? 0) / 20) * total.get(b.targetBusId ?? MASTER));
+    const b = byId.get(id), next = into.get(target(b));
+    into.set(id, isStage(b) ? { stage: id, gain: 1 } : { stage: next.stage, gain: b.muted ? 0 : 10 ** ((b.gainDb ?? 0) / 20) * next.gain });
   }
-  return (busId) => total.get(busId ?? MASTER);
+  return { stages: order.filter((id) => id === MASTER || isStage(byId.get(id))), into: (busId) => into.get(busId ?? MASTER), after: (id) => into.get(target(byId.get(id))) };
 }
 
 /**

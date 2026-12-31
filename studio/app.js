@@ -116,12 +116,13 @@ function renderTimeline(){
 function slider(label,min,max,step,value,fn){const input=el('input');input.type='range';input.min=min;input.max=max;input.step=step;input.value=value;input.setAttribute('aria-label',label);input.addEventListener('change',()=>fn(Number(input.value)));return input;}
 function renderMixer(){
  const mixer=$('mixer');const scroll=mixer.scrollLeft;mixer.replaceChildren();
- for(const t of [...state.tracks,{id:'master',name:'Master',color:'#4bd4c7',gainDb:state.masterGainDb,pan:0}]){
-  const channel=el('div','channel'+(t.id==='master'?' master':''));const title=el('div','channel-top');const color=el('span','track-color');color.style.background=t.color;title.append(color,el('span','',t.name));const bus=dspTarget(t.id),fxBtn=btn('FX',()=>effectsDialog(t.id),'channel-fx'+(bus?.effects||bus?.automation?' fx-active':''));fxBtn.setAttribute('aria-label','Effects '+t.name);title.append(fxBtn);channel.append(title);
-  const pan=el('div','pan-wrap');if(t.id!=='master')pan.append(el('small','','L'),slider('Balance '+t.name,-1,1,.05,t.pan,v=>updateTrack(t.id,{pan:v})),el('small','','R'));else pan.append(el('small','','STEREO OUT'));channel.append(pan);
+ for(const t of [...state.tracks,...(state.buses||[]).map(b=>({...b,id:'bus:'+b.id,busId:b.id,isBus:true,color:'#8c75ff'})),{id:'master',name:'Master',color:'#4bd4c7',gainDb:state.masterGainDb,pan:0}]){
+  const channel=el('div','channel'+(t.id==='master'?' master':t.isBus?' bus':''));const title=el('div','channel-top');const color=el('span','track-color');color.style.background=t.color;title.append(color,el('span','',t.name));const bus=dspTarget(t.id),fxBtn=btn('FX',()=>effectsDialog(t.id),'channel-fx'+(bus?.effects||bus?.automation?' fx-active':''));fxBtn.setAttribute('aria-label','Effects '+t.name);title.append(fxBtn);channel.append(title);
+  const pan=el('div','pan-wrap');if(t.isBus)pan.append(el('small','','BUS → '+((state.buses||[]).find(b=>b.id===t.targetBusId)?.name||'Master')));else if(t.id!=='master')pan.append(el('small','','L'),slider('Balance '+t.name,-1,1,.05,t.pan,v=>updateTrack(t.id,{pan:v})),el('small','','R'));else pan.append(el('small','','STEREO OUT'));channel.append(pan);
   const value=el('output','db-value',t.gainDb.toFixed(1)+' dB'+(bus?.automation?.gainDb?.length?' AUTO':'')),control=el('div','channel-controls');
-  const fader=slider('Gain '+t.name,-60,12,.5,Math.max(-60,t.gainDb),v=>{if(t.id==='master')setState({...state,masterGainDb:v});else updateTrack(t.id,{gainDb:v});});fader.className='fader';fader.addEventListener('input',()=>{value.textContent=Number(fader.value).toFixed(1)+' dB';});control.append(fader);channel.append(control,value);
-  if(t.id!=='master'){const toggles=el('div','mixer-toggles');const m=btn('M',()=>updateTrack(t.id,{muted:!t.muted}),t.muted?'on-mute':'');m.setAttribute('aria-label','Mixer mute '+t.name);const s=btn('S',()=>updateTrack(t.id,{solo:!t.solo}),t.solo?'on-solo':'');s.setAttribute('aria-label','Mixer solo '+t.name);toggles.append(m,s);channel.append(toggles);}
+  const fader=slider('Gain '+t.name,-60,12,.5,Math.max(-60,t.gainDb),v=>{if(t.id==='master')setState({...state,masterGainDb:v});else if(t.isBus)setState(updateBus(state,t.busId,{gainDb:v}));else updateTrack(t.id,{gainDb:v});});fader.className='fader';fader.addEventListener('input',()=>{value.textContent=Number(fader.value).toFixed(1)+' dB';});control.append(fader);channel.append(control,value);
+  if(t.isBus){const toggles=el('div','mixer-toggles'),m=btn('M',()=>setState(updateBus(state,t.busId,{muted:!t.muted})),t.muted?'on-mute':'');m.setAttribute('aria-label','Mixer mute '+t.name);m.setAttribute('aria-pressed',String(!!t.muted));toggles.append(m);channel.append(toggles);}
+  else if(t.id!=='master'){const toggles=el('div','mixer-toggles');const m=btn('M',()=>updateTrack(t.id,{muted:!t.muted}),t.muted?'on-mute':'');m.setAttribute('aria-label','Mixer mute '+t.name);const s=btn('S',()=>updateTrack(t.id,{solo:!t.solo}),t.solo?'on-solo':'');s.setAttribute('aria-label','Mixer solo '+t.name);toggles.append(m,s);channel.append(toggles);}
   mixer.append(channel);
  }mixer.scrollLeft=scroll;
 }
@@ -188,7 +189,8 @@ function busPanel(t){
    select('Bus output',b.targetBusId||'master',[['master','Master'],...buses.filter(o=>o.id!==b.id&&!wouldCreateCycle(buses,b.id,o.id)).map(o=>[o.id,o.name])],v=>act(()=>updateBus(state,b.id,{targetBusId:v}))));
   const mute=btn('M',()=>act(()=>updateBus(state,b.id,{muted:!b.muted})),b.muted?'on-mute':'');mute.setAttribute('aria-label','Mute '+b.name);mute.setAttribute('aria-pressed',String(!!b.muted));
   const del=btn('Remove bus',()=>act(()=>removeBus(state,b.id)),'button compact danger-hover');
-  row.append(mute,del);wrap.append(row);
+  const fx=btn('Bus effects',()=>effectsDialog('bus:'+b.id),'button compact'+(b.effects||b.automation?' fx-active':''));fx.setAttribute('aria-label','Effects for '+b.name);
+  row.append(fx,mute,del);wrap.append(row);
  }
  const add=btn('Add bus',()=>act(()=>addBus(state,'Bus '+(buses.length+1))),'button compact');
  if(buses.length>=MAX_BUSES){add.disabled=true;add.title='Bus limit reached';}
@@ -352,17 +354,19 @@ function midiDialog(forceNew=false){
  showDialog(title,controls,gridHost,status,labels,keys);dialog.classList.add('midi-dialog');draw();
 }
 
+// Effects targets: 'master', a track id, or 'bus:' + a bus id.
+const channelIn=(s,target)=>target.startsWith('bus:')?(s.buses||[]).find(b=>'bus:'+b.id===target):s.tracks.find(t=>t.id===target);
 function dspTarget(target){
  if(target==='master')return {name:'Master',effects:state.masterEffects,automation:state.masterAutomation,gainDb:state.masterGainDb,master:true};
- const t=state.tracks.find(x=>x.id===target);return t?{...t,master:false}:null;
+ const t=channelIn(state,target);return t?{...t,master:false}:null;
 }
 function selectedBus(){return state.tracks.some(t=>t.id===selectedTrack)?selectedTrack:'master';}
 function busSelector(target,onchange){
  const wrap=el('label','fx-bus','Channel'),select=el('select');select.setAttribute('aria-label','Processing channel');
- for(const [key,name] of [['master','Master output'],...state.tracks.map(t=>[t.id,t.name])]){const opt=el('option','',name);opt.value=key;select.append(opt);}select.value=target;select.onchange=()=>onchange(select.value,select);wrap.append(select);return wrap;
+ for(const [key,name] of [['master','Master output'],...state.tracks.map(t=>[t.id,t.name]),...(state.buses||[]).map(b=>['bus:'+b.id,'Bus · '+b.name])]){const opt=el('option','',name);opt.value=key;select.append(opt);}select.value=target;select.onchange=()=>onchange(select.value,select);wrap.append(select);return wrap;
 }
 function applyBus(target,patch){
- const next=structuredClone(state),t=target==='master'?next:next.tracks.find(t=>t.id===target);if(!t)throw Error('Channel unavailable');
+ const next=structuredClone(state),t=target==='master'?next:channelIn(next,target);if(!t)throw Error('Channel unavailable');
  for(const [key,value] of Object.entries(patch)){const k=target==='master'?'master'+key[0].toUpperCase()+key.slice(1):key;if(value===undefined)delete t[k];else t[k]=value;}
  return setState(next);
 }
@@ -391,7 +395,7 @@ function effectsDialog(target=selectedBus()){
   }toggle.onchange=()=>{draft[key].enabled=toggle.checked;changed=true;draw();};card.append(controls);grid.append(card);
  }}
  actions.append(btn('Reset rack',()=>{draft=defaultEffects(bus.master);changed=true;draw();},'button'),btn('Remove rack',()=>{if(applyBus(target,{effects:undefined})){dialog.close();message('Effect rack removed');}},'button'),btn('Apply effects',()=>{try{if(applyBus(target,{effects:validateEffects(draft,bus.master)})){dialog.close();message('Effects applied to '+bus.name);}}catch(e){dialogError(errorText(e));}},'button primary'));
- showDialog(bus.master?'Mastering effects':'Channel effects',top,status,grid,actions);dialog.classList.add('fx-dialog');draw();
+ showDialog(bus.master?'Mastering effects':target.startsWith('bus:')?'Bus effects':'Channel effects',top,status,grid,actions);dialog.classList.add('fx-dialog');draw();
 }
 function automationDialog(target=selectedBus()){
  if(recording||recordPending||busy)return;const bus=dspTarget(target);if(!bus)return;

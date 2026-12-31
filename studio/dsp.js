@@ -4,7 +4,7 @@ const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
 const gain=d=>10**(d/20);
 const num=(v,a,b,label)=>{if(typeof v!=='number'||!Number.isFinite(v)||v<a||v>b)throw Error('Invalid '+label);return v;};
 const bool=(v,label)=>{if(typeof v!=='boolean')throw Error('Invalid '+label);return v;};
-export const DSP_LIMITS=Object.freeze({maxTracks:16,maxSeconds:180,maxFrames:50000000,tailSeconds:4,maxPoints:64});
+export const DSP_LIMITS=Object.freeze({maxTracks:16,maxBuses:8,maxSeconds:180,maxFrames:50000000,tailSeconds:4,maxPoints:64});
 export const LANES=Object.freeze({gainDb:{min:-60,max:12,label:'Volume (dB)'},delayMix:{min:0,max:1,label:'Delay wet mix'},reverbMix:{min:0,max:1,label:'Reverb wet mix'}});
 export function defaultEffects(master=false){return {
  eq:{enabled:false,lowHz:120,lowDb:0,midHz:1100,midDb:0,midQ:1,highHz:6500,highDb:0},
@@ -35,16 +35,19 @@ export function validateAutomation(raw){
   let previous=-1;result[key]=raw[key].map(p=>{if(!p||typeof p!=='object'||Array.isArray(p)||Object.keys(p).some(k=>k!=='time'&&k!=='value'))throw Error('Invalid automation point');const t=num(p.time,0,3600,'automation time');if(t<=previous)throw Error('Automation points must have unique increasing times');previous=t;return {time:t,value:num(p.value,LANES[key].min,LANES[key].max,'automation value')};});
  }return result;
 }
-export function usesDSP(state){return state.masterEffects!==undefined||state.masterAutomation!==undefined||state.tracks.some(t=>t.effects!==undefined||t.automation!==undefined);}
+const processed=c=>c.effects!==undefined||c.automation!==undefined;
+export function usesDSP(state){return state.masterEffects!==undefined||state.masterAutomation!==undefined||state.tracks.some(processed)||!!state.buses?.some(processed);}
+// Buses that need their own processor. A muted bus is silent, so its rack is skipped.
+export function activeDSPBuses(state){return (state.buses||[]).filter(b=>processed(b)&&!b.muted);}
 export function activeDSPTracks(state){const solo=state.tracks.some(t=>t.solo&&!t.muted);return state.tracks.filter(t=>!t.muted&&(!solo||t.solo)&&t.clips.length);}
 export function effectTail(state){
  if(!usesDSP(state))return 0;
- const racks=[state.masterEffects,...activeDSPTracks(state).map(t=>t.effects)];return racks.some(x=>x?.delay?.enabled||x?.reverb?.enabled)?DSP_LIMITS.tailSeconds:0;
+ const racks=[state.masterEffects,...[...activeDSPTracks(state),...activeDSPBuses(state)].map(c=>c.effects)];return racks.some(x=>x?.delay?.enabled||x?.reverb?.enabled)?DSP_LIMITS.tailSeconds:0;
 }
 export function assertDSPBudget(state,end,rate=state.sampleRate||48000){
  if(!usesDSP(state))return;
- const count=activeDSPTracks(state).length;
- if(!Number.isFinite(end)||end<0||end>DSP_LIMITS.maxSeconds+.001||count>DSP_LIMITS.maxTracks||Math.ceil((end+effectTail(state))*rate)*(count+1)>DSP_LIMITS.maxFrames)throw Error('DSP render budget exceeded: limit 16 active tracks, 180 seconds and 50 million stereo bus frames');
+ const count=activeDSPTracks(state).length,buses=activeDSPBuses(state).length;
+ if(!Number.isFinite(end)||end<0||end>DSP_LIMITS.maxSeconds+.001||count>DSP_LIMITS.maxTracks||buses>DSP_LIMITS.maxBuses||Math.ceil((end+effectTail(state))*rate)*(count+buses+1)>DSP_LIMITS.maxFrames)throw Error('DSP render budget exceeded: limit 16 active tracks, 8 buses with effects, 180 seconds and 50 million stereo bus frames');
 }
 export function automationValue(points,time,fallback){
  if(!points?.length)return fallback;

@@ -59,3 +59,18 @@ test('effects graph: track worklet -> bus -> parent bus -> master worklet, all r
   assert.ok(nodes.length);
  }finally{delete globalThis.AudioWorkletNode;}
 });
+test('a bus with effects is one worklet between its tracks and its target; a muted one is plain silence',async()=>{
+ const {Ctx}=fakeContext();const worklets=[];
+ class FxCtx extends Ctx{constructor(){super();this.audioWorklet={addModule:async()=>{}};}}
+ globalThis.OfflineAudioContext=FxCtx;
+ globalThis.AudioWorkletNode=class{constructor(_c,_n,o){this.type='worklet';this.o=o.processorOptions;this.edges=[];this.port={postMessage(){},close(){}};worklets.push(this);}connect(to){this.edges.push(to);}disconnect(){this.disconnected=true;}};
+ try{
+  for(const muted of [false,true]){worklets.length=0;
+   const state=clipState(s=>{s=addBus(s,'Drums');s=updateBus(s,s.buses[0].id,{gainDb:-4,muted});s=setTrackBus(s,'t',s.buses[0].id);s.buses[0].effects=defaultEffects();s.buses[0].effects.compressor.enabled=true;return s;});
+   const engine=new AudioEngine();engine.buffers.set('local:a',{duration:1,length:48000,numberOfChannels:1,sampleRate:48000});await engine._renderBuffer(state);
+   const master=worklets.find(w=>w.o.master);
+   if(muted){assert.equal(worklets.length,2);const track=worklets.find(w=>!w.o.master);assert.equal(track.edges[0].gain.value,0);}
+   else{const bus=worklets.find(w=>w.o.gainDb===-4),track=worklets.find(w=>w!==bus&&w!==master);assert.equal(worklets.length,3);assert.equal(bus.o.effects.compressor.enabled,true);assert.equal(track.edges[0],bus);assert.equal(bus.edges[0],master);assert.ok(bus.disconnected);}
+  }
+ }finally{delete globalThis.AudioWorkletNode;}
+});

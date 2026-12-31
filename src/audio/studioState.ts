@@ -40,6 +40,8 @@ const bus = z.object({
   gainDb: finite.min(-96).max(18).optional(),
   muted: z.boolean().optional(),
   targetBusId: z.string().max(64).optional(),
+  effects: effects().optional(),
+  automation: automation.optional(),
 });
 const track = z.object({
   id: z.string().min(1).max(128),

@@ -185,6 +185,7 @@ export function buildProjectMix(state: unknown, policy: MixPolicy): ProjectMix {
     gainDb: clamp(num(b.gainDb, 0), -60, 24),
     muted: b.muted === true,
     ...(typeof b.targetBusId === "string" ? { targetBusId: b.targetBusId } : {}),
+    ...dspFields(b, false),
   })) : [];
   return {
     tracks,

@@ -37,6 +37,8 @@ export interface Bus {
   gainDb?: number;
   muted?: boolean;
   targetBusId?: string; // absent = master
+  effects?: Effects;
+  automation?: Automation;
 }
 export interface ProjectMix {
   tracks: Track[];
