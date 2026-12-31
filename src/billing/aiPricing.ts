@@ -25,5 +25,8 @@ export function acePrice(seconds: number, highQuality: boolean): { costMicros: n
   return { costMicros, priceMicros: withMarkup(costMicros) };
 }
 
-/** Prepaid credit packs in cents. Songs cost a few cents, less than a card charge's own fee, so they draw on credit. */
-export const CREDIT_PACKS_CENTS: readonly number[] = [500, 1000, 2500];
+/**
+ * Prepaid credit packs in cents. Songs cost a few cents, less than a card charge's own fee, so they draw on credit.
+ * Shown in this order, the first one highlighted: the fixed part of the card fee weighs least on the larger packs.
+ */
+export const CREDIT_PACKS_CENTS: readonly number[] = [1000, 2500, 500];

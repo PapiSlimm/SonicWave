@@ -576,7 +576,8 @@ function aiDialog(){
  const loadOptions=async()=>{try{options=await api.aiOptions();}catch{return;}if(!options.ace.available)return;
   const was=engineSel.value;engineSel.replaceChildren();for(const [v,t,on] of [['minimax','MiniMax Music (songs included in your plan)',options.minimax.available],['ace','ACE-Step (pay per song)',true]])if(on){const o=el('option','',t);o.value=v;engineSel.append(o);}if(was)engineSel.value=was;
   secs.min=options.ace.minSeconds;secs.max=options.ace.maxSeconds;packs.replaceChildren();
-  for(const cents of options.credit.packsCents)packs.append(btn('Add $'+cents/100+' credit',async e=>{const b=e.currentTarget;b.disabled=true;try{if(dirty&&!await saveProject())throw Error('Save before adding credit');location.assign((await api.buyCredit(cents)).url);}catch(err){status.textContent='Could not open checkout: '+errorText(err);b.disabled=false;}},'button compact'));
+  for(const [i,cents] of options.credit.packsCents.entries())packs.append(btn('Add $'+cents/100+' · about '+Math.floor(cents*10000/(180*options.ace.priceMicrosPerSecond)).toLocaleString()+' songs',async e=>{const b=e.currentTarget;b.disabled=true;try{if(dirty&&!await saveProject())throw Error('Save before adding credit');location.assign((await api.buyCredit(cents)).url);}catch(err){status.textContent='Could not open checkout: '+errorText(err);b.disabled=false;}},i?'button compact':'button compact primary'));
+  if(options.credit.packsCents.length)packs.append(el('small','dialog-note','Song counts are for 3-minute songs at standard quality.'));
   le.hidden=false;sync();};
  engineSel.addEventListener('change',sync);hq.addEventListener('change',sync);secs.addEventListener('input',sync);secs.addEventListener('change',()=>{secs.value=seconds();sync();});
  form.append(le,l1,l2,l3,pay,gen);

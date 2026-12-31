@@ -1,6 +1,6 @@
 # L103.0 — ACE-Step pay-per-song AI music
 - Price to the member = provider cost + 60% (`src/billing/aiPricing.ts`, `AI_MARKUP_PERCENT`). ACE-Step costs $0.0003 per second (fal.ai, 31 Dec 2026), so a 3-minute song costs us 5.4c and the member 8.64c. Higher quality doubles both. Plans and included MiniMax songs are unchanged.
-- Paid from prepaid credit ($5, $10, $25 through Stripe Checkout) because a card fee on a single song would exceed its price. Stripe's own fee on a pack comes out of the 60%.
+- Paid from prepaid credit ($10 highlighted, then $25, then $5, through Stripe Checkout; larger packs lose less to the card fee) because a card fee on a single song would exceed its price. Stripe's own fee on a pack comes out of the 60%.
 - `migrations/012_ai_credits.sql`: append-only ledger in integer micro-dollars; cost and price stored on each generation. Additive only.
 - Safety: price confirmed before charging; per-user lock (no overspend in parallel); full refund on failure; abandoned holds refunded after 20 minutes; duplicate Stripe events credited once; Stripe refunds take the credit back; key stays on the server; only fal hosts are followed; audio is re-encoded and verified before it is stored.
 - Off until `FAL_KEY` is set on the service. Until then the studio looks as before and no credit is sold.
