@@ -11,6 +11,7 @@ import {createAudioCache} from './opfs-cache.js';
 import {wouldCreateCycle,MAX_BUSES} from './routing.js';
 import {connectMidiInputs,MidiRecorder,mergeNotes} from './webmidi.js';
 import {mountPatcher} from './patcher.js';
+import {clipAudio,transcribe,notesToPatterns,midiRoom,MAX_TRANSCRIBE_SECONDS} from './transcribe.js';
 import {projectStats} from './stats.js';
 import {LAYOUTS,normalizeLayout,loadLayout,saveLayout,clampPanel} from './workspaces.js';
 const audioCache=createAudioCache();
@@ -131,9 +132,10 @@ function field(label,value,type,onchange,opts={}){
  input.addEventListener('change',()=>{try{onchange(type==='number'?Number(input.value):input.value);}catch(e){report(e);renderInspector();}});l.append(input);f.append(l);return f;
 }
 function renderInspector(){
- const box=$('inspector-body');box.replaceChildren();const f=locate(state,selectedClip),t=state.tracks.find(t=>t.id===selectedTrack);$('inspector-type').textContent=f?'Audio clip':t?'Track':'Session';
+ const box=$('inspector-body');box.replaceChildren();const f=locate(state,selectedClip),t=state.tracks.find(t=>t.id===selectedTrack);$('inspector-type').textContent=f?(f.clip.midi?'MIDI clip':'Audio clip'):t?'Track':'Session';
  if(f){const b=engine.buffers.get(f.clip.src),c=f.clip;const card=el('div','inspector-clip');card.append(el('strong','',c.name),el('small','',c.midi?'MIDI · '+c.midi.instrument+' · '+c.midi.notes.length+' notes':b?'Decoded audio · '+b.numberOfChannels+' ch':'Missing audio source'));box.append(card);
   if(c.midi)box.append(btn('Edit MIDI pattern',()=>midiDialog(),'button primary'));
+  else if(b)box.append(btn('Convert to MIDI',()=>transcribeDialog(c.id),'button'));
   box.append(field('Clip name',c.name,'text',value=>{const next=structuredClone(state);locate(next,c.id).clip.name=String(value).slice(0,120);setState(next);},{maxLength:120}),field('Start (seconds)',c.startTime.toFixed(3),'number',v=>setState(moveClip(state,c.id,v,t.id,b,false)),{min:0,max:3600,step:.01}),
    field('Source offset (seconds)',c.sourceOffsetSec.toFixed(3),'number',v=>setState(trimClip(state,c.id,v,clipDuration(c,b),b)),{min:0,max:3600,step:.01}),
    field('Duration (seconds)',clipDuration(c,b).toFixed(3),'number',v=>setState(trimClip(state,c.id,c.sourceOffsetSec,v,b)),{min:.01,max:3600,step:.01}));
@@ -287,6 +289,32 @@ function prepareMidi(next){
 }
 let previewSource=null;
 function stopPreview(){if(previewSource){try{previewSource.stop();previewSource.disconnect();}catch{}previewSource=null;}}
+function transcribeDialog(clipId){
+ if(busy||recording||recordPending)return;const found=locate(state,clipId),buffer=found&&engine.buffers.get(found.clip.src);if(!buffer||found.clip.midi)return;
+ engine.pause();updateTransport();
+ const clip=structuredClone(found.clip),length=clipDuration(clip,buffer),sid=session.id,room=midiRoom(state),most=Math.floor(Math.min(MAX_TRANSCRIBE_SECONDS,room.seconds));
+ const note=el('p','dialog-note','Finds the notes in “'+clip.name+'” and adds them as a new MIDI track you can edit. It works best on one instrument or voice, not on drums or a full mix. The audio stays on this device.'),status=el('p','dialog-note'),actions=el('div','dialog-actions');status.setAttribute('role','status');
+ let controller=null;const cancel=btn('Cancel',()=>dialog.close(),'button');
+ const go=btn('Convert to MIDI',async()=>{
+  go.disabled=true;const mine=controller=new AbortController();status.textContent='Loading the note detector…';
+  try{
+   const found=await transcribe(await clipAudio(buffer,clip.sourceOffsetSec,length),{signal:mine.signal,onProgress:p=>{status.textContent='Listening… '+Math.round(p*100)+'%';}});
+   if(session.id!==sid||!locate(state,clip.id))throw Error('The project changed. Open the clip and try again');
+   const left=midiRoom(state),{patterns,notes,dropped}=notesToPatterns(found,{bpm:state.bpm,duration:length,maxNotes:Math.max(0,left.notes),maxWork:Math.max(0,left.work)});
+   if(!patterns.length)throw Error(found.length?'This project has no room for more MIDI notes':'No clear notes were found in this clip');
+   const next=structuredClone(state),source=locate(next,clip.id);
+   if(next.tracks.length>=MAX_TRACKS)throw Error('Track limit reached');if(next.tracks.reduce((n,t)=>n+t.clips.length,0)+patterns.length>MAX_CLIPS)throw Error('Clip limit reached');
+   const track=newTrack((source.track.name.slice(0,112)+' (MIDI)'),next.tracks.length);
+   track.clips=patterns.map(({offsetSec,pattern})=>({id:id(),src:'midi:'+id(),name:'MIDI · '+clip.name.slice(0,100),startTime:source.clip.startTime+offsetSec,sourceOffsetSec:0,durationSec:patternDuration(pattern),midi:pattern}));
+   next.tracks.splice(next.tracks.indexOf(source.track)+1,0,track);
+   if(!setState(next))return;selectedTrack=track.id;selectedClip=track.clips[0].id;render();dialog.close();
+   message(notes+' notes added as MIDI'+(dropped?' · '+dropped+' left out (quietest or out of range)':'')+'. Mute the original to hear only the MIDI.');
+  }catch(e){if(!mine.signal.aborted)status.textContent=errorText(e);}finally{go.disabled=false;}
+ },'button primary');
+ if(length>most){go.disabled=true;status.textContent=most<1?'This project has no room for more MIDI.':'This clip is '+Math.round(length)+' seconds long. Split it into parts of at most '+most+' seconds first.';}
+ actions.append(go,cancel);showDialog('Convert audio to MIDI',note,status,actions);
+ dialog.addEventListener('close',()=>controller?.abort(new DOMException('Cancelled','AbortError')),{once:true});
+}
 function midiDialog(forceNew=false){
  if(busy||recording)return;engine.pause();updateTransport();stopPreview();
  const selected=forceNew?null:locate(state,selectedClip),editing=selected?.clip?.midi?selected:null;
