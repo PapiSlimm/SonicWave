@@ -64,10 +64,9 @@ const schema = z.object({
   tracks: z.array(track).max(64),
   buses: z.array(bus).max(32).optional(),
 }).superRefine((p, ctx) => {
-  // Mix buses: a valid acyclic graph ending at master; not combined with effects/automation (render paths differ).
+  // Mix buses: a valid acyclic graph ending at master (works with and without effects/automation).
   if (p.buses?.length) {
     try { validateRouting(p.buses, p.tracks); } catch { ctx.addIssue({ code: "custom", message: "invalid_routing" }); }
-    if (usesDSP(p as any)) ctx.addIssue({ code: "custom", message: "buses_dsp_unsupported" });
   } else if (p.tracks.some((t) => t.busId !== undefined)) ctx.addIssue({ code: "custom", message: "invalid_routing" });
   const clips = p.tracks.flatMap((t) => t.clips);
   if (clips.length > 128) ctx.addIssue({ code: "custom", message: "too_many_clips" });

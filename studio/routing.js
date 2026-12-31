@@ -3,7 +3,6 @@
 // Pure and allocation-light so the same validation can run in the editor (reject a patch
 // before it is applied), in the server schema, and in a future worklet. Buses form a
 // directed acyclic graph that always ends at the implicit "master" bus.
-// Foundation module: project schema v2 (bus lists) is not exposed in the UI yet.
 export const MASTER = 'master';
 export const MAX_BUSES = 32;
 export const MAX_BUS_DEPTH = 8;
@@ -67,6 +66,25 @@ export function validateRouting(buses, tracks = []) {
   if (longest > MAX_BUS_DEPTH) throw Error('Routing chain too deep');
   order.push(MASTER);
   return { order, depth: longest };
+}
+
+/**
+ * Total linear gain between a source routed to `busId` and the master input: the product of every
+ * bus gain on the way, 0 if any bus on the way is muted. Buses are pure linear gain stages, so
+ * scaling each processed track by this value and summing equals summing bus by bus. Used by the
+ * server's effects render; the browser builds the same chain from gain nodes. Fails closed on
+ * invalid routing.
+ * @param {{id:string,gainDb?:number,muted?:boolean,targetBusId?:string}[]} buses
+ * @returns {(busId?:string)=>number}
+ */
+export function busPathGains(buses = [], tracks = []) {
+  const { order } = validateRouting(buses, tracks), byId = new Map(buses.map((b) => [b.id, b])), total = new Map([[MASTER, 1]]);
+  for (const id of [...order].reverse()) {
+    if (id === MASTER) continue;
+    const b = byId.get(id);
+    total.set(id, b.muted ? 0 : 10 ** ((b.gainDb ?? 0) / 20) * total.get(b.targetBusId ?? MASTER));
+  }
+  return (busId) => total.get(busId ?? MASTER);
 }
 
 /**

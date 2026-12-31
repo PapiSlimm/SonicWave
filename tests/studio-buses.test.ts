@@ -11,6 +11,9 @@ import { buildProjectMix, type MixPolicy } from "../src/audio/projectMix.ts";
 import { normalize, blank, newTrack, addBus, updateBus, removeBus, setTrackBus } from "../studio/model.js";
 // @ts-ignore
 import { validateBackupState } from "../studio/backup.js";
+import { defaultEffects, StereoDSP } from "../studio/dsp.js";
+import { busPathGains } from "../studio/routing.js";
+import { runRender } from "../src/audio/renderWorker.ts";
 
 const policy: MixPolicy = { memberIds: new Set(["alice"]), allowedAiTrackIds: new Set() };
 const clip = (id: string) => ({ id, src: "uploads/alice/a.wav", startTime: 0, sourceOffsetSec: 0, durationSec: 1 });
@@ -22,7 +25,7 @@ const run = (args: string[]) => new Promise<Buffer>((res, rej) => {
   p.on("close", (c) => (c === 0 ? res(Buffer.concat(out)) : rej(new Error(err.slice(-500)))));
 });
 
-test("server schema accepts a valid bus graph and rejects cycles, unknown buses, bad ids and DSP combos", () => {
+test("server schema accepts a valid bus graph and rejects cycles, unknown buses, bad ids; buses + effects are accepted", () => {
   const good = base({ buses: [{ id: "drums" }, { id: "kick", targetBusId: "drums" }] }, { busId: "kick" });
   assert.equal(validateStudioState(good, policy).ok, true);
   assert.equal(validateStudioState(base({ buses: [{ id: "a", targetBusId: "b" }, { id: "b", targetBusId: "a" }] }), policy).ok, false);
@@ -33,7 +36,9 @@ test("server schema accepts a valid bus graph and rejects cycles, unknown buses,
   assert.equal(validateStudioState(base({ buses: Array.from({ length: 33 }, (_, i) => ({ id: "b" + i })) }), policy).ok, false);
   const fx = { eq: { enabled: true, midHz: 1000, midDb: 6, midQ: 1 } };
   const withFx = base({ buses: [{ id: "a" }] }, { busId: "a", effects: fx });
-  assert.equal(validateStudioState(withFx, policy).ok, false);
+  const saved: any = validateStudioState(withFx, policy);
+  assert.equal(saved.ok, true); assert.equal(saved.state.tracks[0].busId, "a"); assert.equal(saved.state.tracks[0].effects.eq.enabled, true);
+  assert.equal(validateStudioState({ ...withFx, buses: [{ id: "a", targetBusId: "a" }] }, policy).ok, false); // routing still enforced with effects
 });
 
 test("buildProjectMix carries buses/busId and the filtergraph routes leaves-first", () => {
@@ -96,9 +101,51 @@ test("client model: normalize repairs hostile buses; edit helpers refuse loops a
   validateBackupState(normalize({ name: "x", masterGainDb: 0, tracks: [] }));
 });
 
-test("backup validation: routing is checked and buses+effects are refused", () => {
+test("backup validation: routing is checked and buses+effects round-trip", () => {
   const st = (extra: any) => ({ name: "x", bpm: 120, masterGainDb: -3, sampleRate: 48000, tracks: [{ id: "t", name: "T", gainDb: 0, pan: 0, muted: false, solo: false, clips: [], ...extra.track }], ...extra.top });
   validateBackupState(st({ top: { buses: [{ id: "a", name: "A", gainDb: 0, muted: false }] }, track: { busId: "a" } }));
+  const both = validateBackupState(st({ top: { buses: [{ id: "a", name: "A", gainDb: -3, muted: false }] }, track: { busId: "a", effects: defaultEffects() } }));
+  assert.equal(both.buses[0].gainDb, -3); assert.equal(both.tracks[0].busId, "a"); assert.ok(both.tracks[0].effects);
   assert.throws(() => validateBackupState(st({ top: { buses: [{ id: "a", name: "A", gainDb: 0, muted: false, targetBusId: "a" }] } })), /routing/i);
   assert.throws(() => validateBackupState(st({ top: {}, track: { busId: "a" } })), /routing/i);
+});
+
+test("busPathGains multiplies the chain, honours mute anywhere on the path and rejects bad routing", () => {
+  const g = busPathGains([{ id: "a", gainDb: -6 }, { id: "b", gainDb: -6, targetBusId: "a" }, { id: "m", muted: true }, { id: "n", gainDb: 12, targetBusId: "m" }]);
+  assert.equal(g(undefined), 1); assert.ok(Math.abs(g("b") - 10 ** (-12 / 20)) < 1e-12); assert.equal(g("n"), 0);
+  assert.throws(() => busPathGains([{ id: "a", targetBusId: "b" }, { id: "b", targetBusId: "a" }]), /cycle/i);
+  assert.throws(() => busPathGains([], [{ id: "t", busId: "ghost" }]), /unknown bus/i);
+});
+
+test("cloud render: buses + effects + automation + mastering equal the bus-by-bus reference mix", async (t) => {
+  if (spawnSync("ffmpeg", ["-version"]).status !== 0) return t.skip("ffmpeg not installed");
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "busfx-"));
+  try {
+    const rate = 48000, n = 12000, src = path.join(dir, "s.wav");
+    await run(["-f", "lavfi", "-i", "aevalsrc=0.3*sin(2*PI*440*t)|0.2*sin(2*PI*550*t):d=0.25:s=48000", "-c:a", "pcm_f32le", "-y", src]);
+    const pcm = await run(["-i", src, "-f", "f32le", "-"]);
+    const fx = defaultEffects(); Object.assign(fx.eq, { enabled: true, midHz: 440, midDb: 5 }); Object.assign(fx.delay, { enabled: true, timeMs: 100, mix: 0.4, feedback: 0.2 });
+    const master = defaultEffects(true); master.limiter.ceilingDb = -6;
+    const automation = { gainDb: [{ time: 0, value: -6 }, { time: 0.25, value: 0 }] };
+    const clips = (id: string) => [{ id, src: "uploads/alice/s.wav", startTime: 0, sourceOffsetSec: 0, durationSec: 0.25 }];
+    const project = { sampleRate: rate, masterGainDb: 2, masterEffects: master,
+      buses: [{ id: "drums", gainDb: 4 }, { id: "kick", gainDb: -9, targetBusId: "drums" }, { id: "off", muted: true }],
+      tracks: [{ id: "a", busId: "kick", effects: fx, automation, clips: clips("1") }, { id: "b", busId: "drums", gainDb: -3, pan: 0.3, clips: clips("2") },
+        { id: "c", busId: "off", clips: clips("3") }, { id: "d", gainDb: -10, clips: clips("4") }] };
+    const checked: any = validateStudioState(project, policy); assert.equal(checked.ok, true);
+    let got: Buffer | undefined;
+    await runRender("p", "busfx", { loadProjectMix: async () => buildProjectMix(checked.state, policy),
+      storage: { fetchToLocal: async () => src, upload: async (f: string, key: string) => { got = await run(["-i", f, "-f", "f32le", "-"]); return key; } } } as any);
+    // Reference: sum each bus explicitly, then feed it to its parent.
+    const frames = Math.ceil((0.25 + 4) * rate), L = new Float32Array(frames), R = new Float32Array(frames);
+    for (let i = 0; i < n; i++) { L[i] = pcm.readFloatLE(i * 8); R[i] = pcm.readFloatLE(i * 8 + 4); }
+    const one = (o: any) => { const l = new Float32Array(frames), r = new Float32Array(frames); new StereoDSP({ sampleRate: rate, ...o }).process(L, R, l, r); return [l, r] as const; };
+    const a = one({ effects: fx, automation }), b = one({ gainDb: -3, pan: 0.3 }), d = one({ gainDb: -10 });
+    const sum = [0, 1].map((ch) => Float32Array.from({ length: frames }, (_, i) => { const kick = a[ch]![i]! * 10 ** (-9 / 20); const drums = (kick + b[ch]![i]!) * 10 ** (4 / 20); return drums + d[ch]![i]!; }));
+    const oL = new Float32Array(frames), oR = new Float32Array(frames);
+    new StereoDSP({ sampleRate: rate, effects: master, gainDb: 2, master: true }).process(sum[0]!, sum[1]!, oL, oR);
+    assert.equal(got!.length, frames * 8);
+    let max = 0, peak = 0; for (let i = 0; i < frames; i++) { max = Math.max(max, Math.abs(got!.readFloatLE(i * 8) - oL[i]!), Math.abs(got!.readFloatLE(i * 8 + 4) - oR[i]!)); peak = Math.max(peak, Math.abs(oL[i]!)); }
+    assert.ok(peak > 0.05, "reference is audible"); assert.ok(max < 2e-5, "max error " + max);
+  } finally { await fs.rm(dir, { recursive: true, force: true }); }
 });

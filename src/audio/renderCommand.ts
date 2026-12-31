@@ -40,7 +40,7 @@ export interface Bus {
 }
 export interface ProjectMix {
   tracks: Track[];
-  buses?: Bus[]; // optional mix buses (schema v2); not combined with effects/automation
+  buses?: Bus[]; // optional mix buses (schema v2)
   sampleRate?: number; // default 48000
   masterGainDb?: number; // default 0
   masterEffects?:Effects;

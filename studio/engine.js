@@ -1,7 +1,5 @@
 import {usesDSP,effectTail,activeDSPTracks,assertDSPBudget} from './dsp.js';
-import {dbGain,projectLength,schedulePlan,clamp,activeTracks,usesBuses} from './model.js';
-export const BUS_DSP_MESSAGE='Buses cannot be combined with effects or automation yet. Remove the buses or the effects.';
-const assertBusSupport=state=>{if(usesBuses(state)&&usesDSP(state))throw Error(BUS_DSP_MESSAGE);};
+import {dbGain,projectLength,schedulePlan,clamp,activeTracks} from './model.js';
 export function wavBytes(buffer){
  const channels=Math.min(2,buffer.numberOfChannels),frames=buffer.length,bits=16,dataLength=frames*channels*2;
  const ab=new ArrayBuffer(44+dataLength);const v=new DataView(ab);const tag=(p,s)=>{for(let i=0;i<s.length;i++)v.setUint8(p+i,s.charCodeAt(i));};
@@ -9,12 +7,18 @@ export function wavBytes(buffer){
  const data=Array.from({length:channels},(_,i)=>buffer.getChannelData(i));
  for(let i=0,index=44;i<frames;i++)for(let c=0;c<channels;c++,index+=2){const x=clamp(data[c][i]||0,-1,1);v.setInt16(index,x<0?Math.round(x*32768):Math.round(x*32767),true);}return ab;
 }
+// Mix buses: stereo gain stages wired bus -> parent bus -> master. Shared by the plain and the
+// effects graph, so a bus behaves the same with and without effects on its tracks.
+function busGraph(ctx,state,master){
+ const nodes=new Map();
+ for(const b of state.buses||[]){const g=ctx.createGain();g.channelCount=2;g.channelCountMode='explicit';g.channelInterpretation='speakers';g.gain.value=b.muted?0:dbGain(b.gainDb);nodes.set(b.id,g);}
+ for(const b of state.buses||[])nodes.get(b.id).connect(nodes.get(b.targetBusId)||master);
+ return nodes;
+}
 function graph(ctx,state,destination){
  const master=ctx.createGain();master.gain.value=dbGain(state.masterGainDb);master.connect(destination);
  const tracks=new Map();const active=new Set(activeTracks(state).map(t=>t.id));
- const busNodes=new Map();
- for(const b of state.buses||[]){const g=ctx.createGain();g.channelCount=2;g.channelCountMode='explicit';g.channelInterpretation='speakers';g.gain.value=b.muted?0:dbGain(b.gainDb);busNodes.set(b.id,g);}
- for(const b of state.buses||[])busNodes.get(b.id).connect(busNodes.get(b.targetBusId)||master);
+ const busNodes=busGraph(ctx,state,master);
  for(const t of state.tracks){
   const input=ctx.createGain();input.channelCount=2;input.channelCountMode='explicit';input.channelInterpretation='speakers';input.gain.value=active.has(t.id)?dbGain(t.gainDb):0;
   const split=ctx.createChannelSplitter(2),left=ctx.createGain(),right=ctx.createGain(),merge=ctx.createChannelMerger(2);
@@ -31,12 +35,13 @@ async function loadDSP(ctx){
 }
 function advancedGraph(ctx,state,destination,anchor,pos,onError){
  const anchorFrame=Math.round(anchor*ctx.sampleRate),nodes=[],inputs=[],tracks=new Map(),failed=new WeakSet();
- let disconnected=false;
+ let disconnected=false,busNodes=new Map();
  // Close the main-side port only after the processor confirms it has released
  // state; for completed offline contexts there is no active render thread.
  function disconnect(){
   if(disconnected)return;disconnected=true;
   for(const input of inputs)input.disconnect();
+  for(const g of busNodes.values())g.disconnect();
   for(const n of nodes){
    n.onprocessorerror=null;
    try{
@@ -54,9 +59,9 @@ function advancedGraph(ctx,state,destination,anchor,pos,onError){
   nodes.push(n);n.onprocessorerror=()=>{failed.add(n);n.port.close();onError?.(Error('Audio DSP processor failed'));};return n;
  };
  try{
-  const master=node(state.masterEffects,state.masterAutomation,state.masterGainDb,0,true);master.connect(destination);
+  const master=node(state.masterEffects,state.masterAutomation,state.masterGainDb,0,true);master.connect(destination);busNodes=busGraph(ctx,state,master);
   for(const t of activeDSPTracks(state)){
-   const input=ctx.createGain();inputs.push(input);input.channelCount=2;input.channelCountMode='explicit';input.channelInterpretation='speakers';const fx=node(t.effects,t.automation,t.gainDb,t.pan);input.connect(fx);fx.connect(master);tracks.set(t.id,{input,fx});
+   const input=ctx.createGain();inputs.push(input);input.channelCount=2;input.channelCountMode='explicit';input.channelInterpretation='speakers';const fx=node(t.effects,t.automation,t.gainDb,t.pan);input.connect(fx);fx.connect(busNodes.get(t.busId)||master);tracks.set(t.id,{input,fx});
   }
   return {master,tracks,disconnect};
  }catch(e){disconnect();throw e;}
@@ -71,7 +76,7 @@ export class AudioEngine{
  time(){return this.playing?this.position+Math.max(0,this.context().currentTime-this.anchor):this.position;}
  pause(){this.generation++;this.position=this.time();this.playing=false;for(const s of this.sources){try{s.stop();}catch{}try{s.disconnect();}catch{}}this.sources=[];this.graph?.disconnect();this.graph=null;this.analyser?.disconnect();this.analyser=null;}
  stop(){this.pause();this.position=0;}
- async play(state,pos=this.position){assertBusSupport(state);this.pause();this.dspError=null;const generation=this.generation,ctx=this.context(),advanced=usesDSP(state);await ctx.resume();
+ async play(state,pos=this.position){this.pause();this.dspError=null;const generation=this.generation,ctx=this.context(),advanced=usesDSP(state);await ctx.resume();
   if(advanced){const end=projectLength({...state,tracks:activeDSPTracks(state)},this.buffers);assertDSPBudget(state,end,ctx.sampleRate);await loadDSP(ctx);}
   if(generation!==this.generation)return false;
   this.position=clamp(pos,0,this.duration(state));this.anchor=Math.ceil((ctx.currentTime+.05)*ctx.sampleRate)/ctx.sampleRate;
@@ -83,7 +88,6 @@ export class AudioEngine{
   }catch(e){this.pause();throw e;}
  }
  async _renderBuffer(state){
-  assertBusSupport(state);
   const end=projectLength(state,this.buffers);if(end<=0)throw Error('Add audio before exporting');
   const advanced=usesDSP(state),sampleRate=state.sampleRate||48000,dryEnd=advanced?projectLength({...state,tracks:activeDSPTracks(state)},this.buffers):end;
   if(advanced)assertDSPBudget(state,dryEnd,sampleRate);else if(end>180)throw Error('Local export supports sessions up to 3 minutes; use cloud render for longer projects');

@@ -1,6 +1,6 @@
 import {validateEffects,validateAutomation,usesDSP,assertDSPBudget,activeDSPTracks} from './dsp.js';
 import {validatePattern,patternDuration,patternWork,MIDI_SOURCE} from './synth.js';
-import {id,normalize,MAX_TRACKS,MAX_CLIPS,usesBuses} from './model.js';
+import {id,normalize,MAX_TRACKS,MAX_CLIPS} from './model.js';
 import {validateRouting,isBusId,MAX_BUSES} from './routing.js';
 export const MAX_BACKUP_BYTES=64*1024**2;
 const fail=msg=>{throw Error(msg);};
@@ -28,7 +28,7 @@ export function validateBackupState(raw){
  }
  if(notes>512||seconds>300||work>240)fail('MIDI budget exceeded');
  // Reconstruct allowed fields; no untrusted keys, executable content, URLs, or credentials used.
- const state=normalize(raw);if(usesBuses(state)&&usesDSP(state))fail('Buses cannot be combined with effects or automation');if(usesDSP(state))assertDSPBudget(state,activeDSPTracks(state).flatMap(t=>t.clips).reduce((end,c)=>Math.max(end,c.startTime+c.durationSec),0));return state;
+ const state=normalize(raw);if(usesDSP(state))assertDSPBudget(state,activeDSPTracks(state).flatMap(t=>t.clips).reduce((end,c)=>Math.max(end,c.startTime+c.durationSec),0));return state;
 }
 export async function createBackup(raw,getBlob){
  const state=validateBackupState(raw),assets=[];let size=0;

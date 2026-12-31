@@ -1,7 +1,8 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {AudioEngine,BUS_DSP_MESSAGE} from '../studio/engine.js';
+import {AudioEngine} from '../studio/engine.js';
 import {normalize,addBus,updateBus,setTrackBus} from '../studio/model.js';
+import {defaultEffects} from '../studio/dsp.js';
 
 // Recording fake of just enough Web Audio to inspect the graph the engine builds.
 function fakeContext(){
@@ -42,8 +43,19 @@ test('muted bus has zero gain',async()=>{
  const state=clipState(s=>{s=addBus(s,'B');s=updateBus(s,s.buses[0].id,{muted:true,gainDb:6});return setTrackBus(s,'t',s.buses[0].id);});
  const nodes=await build(state);const merge=nodes.find(n=>n.type==='merge');assert.equal(merge.edges[0].gain.value,0);
 });
-test('buses combined with effects are refused with a clear message',async()=>{
- const state=clipState(s=>{s=addBus(s,'B');s.tracks[0].effects={eq:{enabled:true,midHz:1000,midDb:6,midQ:1}};return s;});
- await assert.rejects(()=>build(state),new RegExp(BUS_DSP_MESSAGE.slice(0,20)));
- await assert.rejects(()=>new AudioEngine().play(state),/Buses cannot be combined/);
+test('effects graph: track worklet -> bus -> parent bus -> master worklet, all released on disconnect',async()=>{
+ const {Ctx,nodes}=fakeContext();const worklets=[];
+ class FxCtx extends Ctx{constructor(){super();this.audioWorklet={addModule:async()=>{}};}}
+ globalThis.OfflineAudioContext=FxCtx;
+ globalThis.AudioWorkletNode=class{constructor(_c,_n,o){this.type='worklet';this.master=o.processorOptions.master;this.edges=[];this.port={postMessage(){},close(){}};worklets.push(this);}connect(to){this.edges.push(to);}disconnect(){this.disconnected=true;}};
+ try{
+  const state=clipState(s=>{s=addBus(s,'Drums');s=addBus(s,'Kick');const [d,k]=s.buses;s=updateBus(s,k.id,{targetBusId:d.id,gainDb:-6});s=updateBus(s,d.id,{muted:true});s=setTrackBus(s,'t',k.id);s.tracks[0].effects=defaultEffects();return s;});
+  const engine=new AudioEngine();engine.buffers.set('local:a',{duration:1,length:48000,numberOfChannels:1,sampleRate:48000});
+  await engine._renderBuffer(state);
+  const master=worklets.find(w=>w.master),track=worklets.find(w=>!w.master),kick=track.edges[0];
+  assert.equal(kick.type,'gain');assert.ok(Math.abs(kick.gain.value-10**(-6/20))<1e-9);
+  const drums=kick.edges[0];assert.equal(drums.gain.value,0);assert.equal(drums.edges[0],master);
+  assert.equal(master.edges[0].type,'destination');assert.ok(kick.disconnected&&drums.disconnected);
+  assert.ok(nodes.length);
+ }finally{delete globalThis.AudioWorkletNode;}
 });

@@ -6,6 +6,7 @@ import { promises as fs } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import { join } from "node:path";
 import { StereoDSP,activeDSPTracks,assertDSPBudget,effectTail } from "../../studio/dsp.js";
+import { busPathGains } from "../../studio/routing.js";
 import { buildDryStemArgs,type ProjectMix } from "./renderCommand.ts";
 const BLOCK=4096,FRAME_BYTES=8;
 async function readBlock(file:FileHandle,buf:Buffer,bytes:number,pos:number){
@@ -21,6 +22,7 @@ export async function renderDSP(mix:ProjectMix,workDir:string,outPath:string,run
  if(clips.some(c=>c.durationSec===undefined))throw Error("DSP requires explicit clip durations; open and save the project");
  const end=clips.reduce((n,c)=>Math.max(n,c.startTime+(c.durationSec??0)),0);
  assertDSPBudget(mix,end,rate);
+ const pathGain=busPathGains(mix.buses??[],mix.tracks);
  const frames=end>0?Math.ceil((end+effectTail(mix))*rate):Math.round(rate),maxBytes=frames*FRAME_BYTES;
  const sumPath=join(workDir,"dsp-sum.f32le"),sum=await fs.open(sumPath,"w+");
  const left=new Float32Array(BLOCK),right=new Float32Array(BLOCK),outL=new Float32Array(BLOCK),outR=new Float32Array(BLOCK);
@@ -35,14 +37,14 @@ export async function renderDSP(mix:ProjectMix,workDir:string,outPath:string,run
    const stat=await fs.stat(stemPath);if(stat.size>Math.ceil((trackEnd+.02)*rate)*FRAME_BYTES||stat.size%FRAME_BYTES)throw Error("Invalid DSP stem size");
    const stem=await fs.open(stemPath,"r");
    try{
-    const dsp=new StereoDSP({sampleRate:rate,effects:t.effects,automation:t.automation,gainDb:t.gainDb??0,pan:t.pan??0});
+    const dsp=new StereoDSP({sampleRate:rate,effects:t.effects,automation:t.automation,gainDb:t.gainDb??0,pan:t.pan??0}),bus=pathGain(t.busId);
     for(let frame=0;frame<frames;frame+=BLOCK){
      signal?.throwIfAborted();
      const count=Math.min(BLOCK,frames-frame),bytes=count*FRAME_BYTES,pos=frame*FRAME_BYTES;
      await readBlock(stem,dry,bytes,pos);await readBlock(sum,acc,bytes,pos);
      for(let i=0;i<count;i++){left[i]=dry.readFloatLE(i*8);right[i]=dry.readFloatLE(i*8+4);}
      dsp.process(left,right,outL,outR,count);
-     for(let i=0;i<count;i++){acc.writeFloatLE(acc.readFloatLE(i*8)+outL[i]!,i*8);acc.writeFloatLE(acc.readFloatLE(i*8+4)+outR[i]!,i*8+4);}
+     for(let i=0;i<count;i++){acc.writeFloatLE(acc.readFloatLE(i*8)+outL[i]!*bus,i*8);acc.writeFloatLE(acc.readFloatLE(i*8+4)+outR[i]!*bus,i*8+4);}
      await writeBlock(sum,acc,bytes,pos);
     }
    }finally{await stem.close();await fs.rm(stemPath,{force:true});}

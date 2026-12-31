@@ -22,7 +22,6 @@ export function normalizeBuses(raw){
  try{validateRouting(out);}catch{for(const b of out)delete b.targetBusId;} // cycle or too deep: fall back to flat routing
  return out;
 }
-export const usesBuses=state=>Array.isArray(state?.buses)&&state.buses.length>0;
 const bounded=(value,fallback,lo,hi)=>Number.isFinite(value)?clamp(value,lo,hi):fallback;
 export function normalize(raw={},name='Untitled session',bpm=120){
  const seenTracks=new Set(),seenClips=new Set();let clipBudget=MAX_CLIPS;

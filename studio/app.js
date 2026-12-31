@@ -148,9 +148,8 @@ let patchView=null;
 function patchDialog(){
  const host=el('div','patch-host'),bar=el('div','fx-actions');
  const add=btn('Add bus',()=>{try{setState(addBus(state,'Bus '+((state.buses||[]).length+1)));}catch(e){report(e);}},'button compact');
- const note=el('p','inspector-note');
- const sync=()=>{const full=(state.buses||[]).length>=MAX_BUSES,dsp=usesDSP(state);add.disabled=full||dsp;add.title=dsp?'Buses cannot be combined with effects or automation yet':full?'Bus limit reached':'';note.textContent=dsp?'This session has effects or automation: buses are blocked until one of them is removed.':'';};
- bar.append(add);showDialog('Patch bay',bar,note,host);dialog.classList.add('patch-dialog');
+ const sync=()=>{const full=(state.buses||[]).length>=MAX_BUSES;add.disabled=full;add.title=full?'Bus limit reached':'';};
+ bar.append(add);showDialog('Patch bay',bar,host);dialog.classList.add('patch-dialog');
  patchView=mountPatcher(host,{getState:()=>state,apply:next=>{setState(next);},report});sync();
  patchView.sync=sync;
  dialog.addEventListener('close',()=>{patchView?.destroy();patchView=null;},{once:true});
@@ -192,8 +191,8 @@ function busPanel(t){
   row.append(mute,del);wrap.append(row);
  }
  const add=btn('Add bus',()=>act(()=>addBus(state,'Bus '+(buses.length+1))),'button compact');
- if(buses.length>=MAX_BUSES||usesDSP(state)){add.disabled=true;add.title=usesDSP(state)?'Buses cannot be combined with effects or automation yet':'Bus limit reached';}
- wrap.append(add,btn('Open patch bay',()=>patchDialog(),'button compact'));if(buses.length&&usesDSP(state))wrap.append(el('p','inspector-note','This session has effects or automation: playback and export are blocked until the buses or the effects are removed.'));
+ if(buses.length>=MAX_BUSES){add.disabled=true;add.title='Bus limit reached';}
+ wrap.append(add,btn('Open patch bay',()=>patchDialog(),'button compact'));
  return wrap;
 }
 function renderLibrary(){

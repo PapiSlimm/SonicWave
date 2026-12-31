@@ -21,3 +21,7 @@ dialog.patch-dialog{width:min(980px,94vw);max-width:94vw;max-height:92vh}.patch-
 body[data-layout=focus] .workspace{grid-template-columns:minmax(0,1fr)}body[data-layout=focus] .sidebar,body[data-layout=focus] .inspector{display:none}
 body[data-layout=float] .workspace{grid-template-columns:212px minmax(0,1fr)}body[data-layout=float] .inspector{position:fixed;z-index:30;width:262px;max-height:70dvh;border:1px solid #3a4960;border-radius:10px;box-shadow:0 14px 44px #000b}body[data-layout=float] .inspector-head{cursor:grab;touch-action:none}}
 dialog.stats-dialog{width:min(720px,94vw);max-height:92vh}.stats-box{display:grid;gap:14px}.stats-grid{display:grid;grid-template-columns:max-content 1fr;gap:4px 16px;margin:0}.stats-grid dt{color:#8c97ab}.stats-grid dd{margin:0;color:#e6eaf4}.stats-scroll{overflow:auto;max-height:36vh;border:1px solid #354258;border-radius:8px}.stats-table{border-collapse:collapse;width:100%;font-size:13px}.stats-table th,.stats-table td{padding:6px 10px;text-align:left;border-bottom:1px solid #2a3547;white-space:nowrap}.stats-table th{position:sticky;top:0;background:#182131;color:#8c97ab;font-weight:600}.stats-table tr.hot td{color:#ff8a9a}.stats-hints{margin:0;padding-left:18px;display:grid;gap:4px;color:#cdd6e6}
+.patch-host{min-width:0}#back{white-space:nowrap;letter-spacing:-1px;font-size:11px}
+/* Workspace layouts only apply from 851px up, so the picker is hidden below that. */
+@media(max-width:850px){.layout-select{display:none}}
+@media(max-width:380px){.transport-metric input{width:50px}}

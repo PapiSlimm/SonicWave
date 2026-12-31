@@ -7,4 +7,8 @@ export function validateRouting(
   buses: { id: string; targetBusId?: string | null }[],
   tracks?: { id?: string; busId?: string }[],
 ): { order: string[]; depth: number };
+export function busPathGains(
+  buses?: { id: string; gainDb?: number; muted?: boolean; targetBusId?: string }[],
+  tracks?: { id?: string; busId?: string }[],
+): (busId?: string) => number;
 export function panGains(pan: number, law?: "balance" | "constant-power"): { left: number; right: number };
