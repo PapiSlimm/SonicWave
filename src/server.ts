@@ -32,6 +32,7 @@ import { createLinkRoutes, logEcosystemCheck, notifyEcosystem } from "./ecosyste
 import { createMusicGen } from "./ai/musicGen.ts";
 import { makeJwtVerify } from "./middleware/auth.ts";
 import { createAuthRoutes } from "./auth/authRoutes.ts";
+import { checkMail } from "./auth/mail.ts";
 import { rateLimit, redisRateStore } from "./security/rateLimit.ts";
 import { mergeAndSaveDoc } from "./realtime/docStore.ts";
 import { buildProjectMix } from "./audio/projectMix.ts";
@@ -154,6 +155,8 @@ async function main() {
   app.use("/api/auth/login",    limit("login-ip",    60,   20));
   app.use("/api/auth/login",    limit("login-acct",  900,  8, acct, false));   // per-account brute-force guard
   app.use("/api/auth/register", limit("register-ip", 3600, 10));
+  app.use(["/api/auth/forgot-password", "/api/auth/resend-confirmation"], limit("auth-mail", 3600, 6)); // each one sends an email
+  app.use("/api/auth/reset-password", limit("auth-reset", 900, 10));
   app.use("/api/auth",          limit("auth-all",    60,   60));
   app.use("/api/ai",            limit("ai",          60,   10));
   app.use("/api/upload",        limit("upload",      60,   30));
@@ -181,7 +184,7 @@ async function main() {
   });
 
   // ── Auth routes (register / login / me — no Google dependency) ─────────────
-  app.use("/api/auth", createAuthRoutes({ db, jwtSecret, logger, onRegistered: () => notifyEcosystem(logger, "sonicwave.member.joined", { via: "sonicwave" }) }));
+  app.use("/api/auth", createAuthRoutes({ db, jwtSecret, logger, publicUrl: process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || `http://localhost:${config.port}`, onRegistered: () => notifyEcosystem(logger, "sonicwave.member.joined", { via: "sonicwave" }) }));
 
   // ── V12 links: sign-in from SonicStream, and V12 OS totals ──────────────────
   app.use("/api/ecosystem/handoff", limit("handoff", 60, 20));
@@ -364,6 +367,7 @@ async function main() {
       corsOrigins: config.corsOrigins,
     }, "Service ready");
     void logEcosystemCheck(logger);
+    void checkMail().then((state) => (state === "OK" ? logger.info : logger.error).call(logger, {}, `[email] ${state}`));
   });
 }
 

@@ -124,7 +124,7 @@ export function createLinkRoutes({ db, jwtSecret, logger, claimOnce, env = proce
         // would let someone register a stranger's address here first and wait for them to arrive.
         const name = typeof c.name === "string" ? c.name.slice(0, 80) : null;
         const { rows } = await db.query<{ id: string; email: string; display_name: string | null }>(
-          `INSERT INTO users (email, password_hash, display_name, v12_subject) VALUES ($1, '!opened-from-sonicstream', $2, $3)
+          `INSERT INTO users (email, password_hash, display_name, v12_subject, email_verified_at) VALUES ($1, '!opened-from-sonicstream', $2, $3, now())
            ON CONFLICT DO NOTHING RETURNING id, email, display_name`, [email, name, c.sub]);
         user = rows[0] ?? await find(); // a second tab may have created it first
         if (!user) return res.status(409).json({ error: HANDOFF_ERRORS.link });
