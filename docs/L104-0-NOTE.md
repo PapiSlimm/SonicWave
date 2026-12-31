@@ -8,3 +8,4 @@
 - Tests: cloud render against a bus-by-bus reference (nested buses, compressor, reverb, automation, mute), worklet wiring, save, backup, limits, browser export.
 - Rollback: older versions drop bus racks when a project is saved, so revert only if needed.
 - Not included: pan on a bus, sidechain, sends.
+- Also fixed: timeline bar numbers repeated or skipped at some tempos (for example 1, 2, 3, 3, 5 at 121 BPM). Labels only; clip timing was never affected.

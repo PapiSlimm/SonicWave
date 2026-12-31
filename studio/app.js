@@ -5,7 +5,7 @@ import {INSTRUMENTS,MIDI_SOURCE,validatePattern,patternDuration,patternWork,midi
 import {createBackup,readBackup} from './backup.js';
 import {defaultEffects,validateEffects,validateAutomation,usesDSP,assertDSPBudget,activeDSPTracks,LANES,automationValue,setAutomationPoint} from './dsp.js';
 import * as local from './local.js';
-import {addBus,updateBus,removeBus,setTrackBus,blank,newTrack,normalize,History,locate,moveClip,splitClip,trimClip,duplicateClip,clipDuration,projectLength,quantize,formatTime,id,clamp,MAX_CLIPS,MAX_TRACKS,activeTracks} from './model.js';
+import {barTicks,addBus,updateBus,removeBus,setTrackBus,blank,newTrack,normalize,History,locate,moveClip,splitClip,trimClip,duplicateClip,clipDuration,projectLength,quantize,formatTime,id,clamp,MAX_CLIPS,MAX_TRACKS,activeTracks} from './model.js';
 import {pyramidFor,columnPeaks} from './peaks.js';
 import {createAudioCache} from './opfs-cache.js';
 import {wouldCreateCycle,MAX_BUSES} from './routing.js';
@@ -84,7 +84,7 @@ function renderTimeline(){
  timeline.replaceChildren();const duration=Math.max(18,engine.duration(state)+4);px=52*zoom;const trackHead=parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--track-head'))||170;
  const width=Math.max(Math.ceil(duration*px),Math.max(0,timeline.parentElement.clientWidth-trackHead));timeline.style.width=(width+trackHead)+'px';timeline.style.setProperty('--grid-size',(px*60/state.bpm)+'px');
  const rulerRow=el('div','ruler-row'),label=el('div','ruler-label','TRACK / CHANNEL'),ruler=el('div','ruler');ruler.style.width=width+'px';
- const beat=60/state.bpm,step=beat*4*Math.max(1,Math.ceil(duration/beat/4/100));for(let t=0;t<=width/px;t+=step){const marker=el('span','ruler-tick major',String(Math.floor(t/(beat*4))+1));marker.style.left=t*px+'px';ruler.append(marker);if(step*px>100){for(let j=1;j<4;j++){let x=t+j*step/4;if(x<=width/px){const st=el('span','ruler-tick');st.style.left=x*px+'px';ruler.append(st);}}}}
+ const {step,ticks}=barTicks(state.bpm,duration,width/px);for(const {bar,time:t} of ticks){const marker=el('span','ruler-tick major',String(bar));marker.style.left=t*px+'px';ruler.append(marker);if(step*px>100){for(let j=1;j<4;j++){let x=t+j*step/4;if(x<=width/px){const st=el('span','ruler-tick');st.style.left=x*px+'px';ruler.append(st);}}}}
  ruler.addEventListener('click',e=>seek((e.clientX-ruler.getBoundingClientRect().left)/px));rulerRow.append(label,ruler);timeline.append(rulerRow);
  const waveDraw=[];
  for(const [index,t] of state.tracks.entries()){

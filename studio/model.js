@@ -95,6 +95,12 @@ export function schedulePlan(state,buffers,position=0){
  for(const t of activeTracks(state)){for(const c of t.clips){const b=buffers.get(c.src);if(!b)continue;const length=clipDuration(c,b);if(!Number.isFinite(length))continue;const elapsed=Math.max(0,position-c.startTime),remaining=length-elapsed;if(remaining<=.001)continue;result.push({trackId:t.id,clipId:c.id,src:c.src,when:Math.max(0,c.startTime-position),offset:(c.sourceOffsetSec||0)+elapsed,duration:remaining});}}
  return result;
 }
+/** Ruler bar lines. Bars are counted, not divided back out of a running time, which mislabelled them at some tempos. */
+export function barTicks(bpm,duration,visible){
+ const bar=240/bpm,every=Math.max(1,Math.ceil(duration/bar/100)),ticks=[];
+ for(let n=0;n*bar<=visible;n+=every)ticks.push({bar:n+1,time:n*bar});
+ return {step:bar*every,ticks};
+}
 export function formatTime(s){s=Math.max(0,s);return String(Math.floor(s/60)).padStart(2,'0')+':'+(s%60).toFixed(1).padStart(4,'0');}
 
 // ---- bus editing (pure: each returns a new state, throws on invalid requests) ----
