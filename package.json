@@ -12,7 +12,7 @@
     "typecheck": "tsc -p tsconfig.json",
     "migrate": "tsx src/db/migrate.ts",
     "build": "esbuild src/server.ts --bundle --platform=node --format=cjs --packages=external --outfile=dist/server.cjs",
-    "check:studio": "node --check studio/app.js && node --check studio/engine.js && node --check studio/model.js && node --check studio/api.js && node --check studio/local.js && node --check studio/synth.js && node --check studio/backup.js && node --check studio/dsp.js && node --check studio/dsp-worklet.js && node --check studio/quality.js && node --check studio/quality-worker.js && node --check studio/audio-diagnostic.js && node --check studio/audio-diagnostic-worklet.js && node --check studio/audio-diagnostic-worker.js && node --check studio/audio-diagnostic-session.js",
+    "check:studio": "node --check studio/app.js && node --check studio/engine.js && node --check studio/model.js && node --check studio/api.js && node --check studio/local.js && node --check studio/synth.js && node --check studio/backup.js && node --check studio/dsp.js && node --check studio/dsp-worklet.js && node --check studio/quality.js && node --check studio/quality-worker.js && node --check studio/audio-diagnostic.js && node --check studio/audio-diagnostic-worklet.js && node --check studio/audio-diagnostic-worker.js && node --check studio/audio-diagnostic-session.js && node --check studio/peaks.js && node --check studio/routing.js && node --check studio/opfs-cache.js && node --check studio/webmidi.js && node --check studio/patcher.js && node --check studio/stats.js && node --check studio/workspaces.js",
     "e2e:studio": "tsx tests/e2e/studio-harness.ts",
     "test:cloud-smoke": "node scripts/cloud-smoke.mjs",
     "test:reliability": "node scripts/reliability-smoke.mjs",

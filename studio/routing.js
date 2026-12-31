@@ -8,6 +8,7 @@ export const MASTER = 'master';
 export const MAX_BUSES = 32;
 export const MAX_BUS_DEPTH = 8;
 const ID = /^[A-Za-z0-9_-]{1,64}$/;
+export const isBusId = (v) => typeof v === 'string' && ID.test(v) && v !== MASTER;
 
 /** Does pointing `busId` at `targetId` close a loop? (UI pre-flight for patching.) */
 export function wouldCreateCycle(buses, busId, targetId) {

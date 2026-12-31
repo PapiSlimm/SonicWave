@@ -1,0 +1,5 @@
+{
+  "extends": "./tsconfig.json",
+  "include": ["src/**/*", "tests/**/*"],
+  "exclude": ["tests/e2e/**", "tests/pg.integration.test.ts", "tests/studio.integration.test.ts"]
+}

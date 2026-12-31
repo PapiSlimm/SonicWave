@@ -172,6 +172,7 @@ export function buildProjectMix(state: unknown, policy: MixPolicy): ProjectMix {
       muted: t?.muted === true,
       solo: t?.solo === true,
       pan: clamp(num(t?.pan, 0), -1, 1),
+      ...(typeof t?.busId === "string" ? { busId: t.busId } : {}),
       ...dspFields(t, false),
       clips,
     });
@@ -179,8 +180,15 @@ export function buildProjectMix(state: unknown, policy: MixPolicy): ProjectMix {
 
   if (!midiBudgetOk(midiPatterns)) throw new MediaOwnershipError("midi budget");
   const rate = num(s.sampleRate, 48000);
+  const buses = Array.isArray(s.buses) ? s.buses.slice(0, 32).filter((b: any) => b && typeof b.id === "string").map((b: any) => ({
+    id: String(b.id),
+    gainDb: clamp(num(b.gainDb, 0), -60, 24),
+    muted: b.muted === true,
+    ...(typeof b.targetBusId === "string" ? { targetBusId: b.targetBusId } : {}),
+  })) : [];
   return {
     tracks,
+    ...(buses.length ? { buses } : {}),
     sampleRate: ALLOWED_RATES.has(rate) ? rate : 48000,
     masterGainDb: clamp(num(s.masterGainDb, 0), -60, 12),
     ...(s.masterEffects !== undefined ? { masterEffects: safeEffects(s.masterEffects, true) } : {}),

@@ -11,6 +11,7 @@ import { execFileSync } from "node:child_process";
 
 import type { Effects, Automation } from "../../studio/dsp.js";
 import type { MidiPattern } from "../../studio/synth.js";
+import { validateRouting, MASTER } from "../../studio/routing.js";
 
 export interface Clip {
   id: string;
@@ -26,12 +27,20 @@ export interface Track {
   muted?: boolean;
   solo?:boolean;
   pan?:number; // stereo balance, -1 left, +1 right
+  busId?:string; // destination bus (absent = master)
   effects?:Effects;
   automation?:Automation;
   clips: Clip[];
 }
+export interface Bus {
+  id: string;
+  gainDb?: number;
+  muted?: boolean;
+  targetBusId?: string; // absent = master
+}
 export interface ProjectMix {
   tracks: Track[];
+  buses?: Bus[]; // optional mix buses (schema v2); not combined with effects/automation
   sampleRate?: number; // default 48000
   masterGainDb?: number; // default 0
   masterEffects?:Effects;
@@ -76,6 +85,9 @@ export function buildMixArgs(project: ProjectMix, outputPath: string): MixPlan {
   const inputs: string[] = [];
   const filters: string[] = [];
   const mixLabels: string[] = [];
+  const byDest = new Map<string, string[]>(); // bus id (or master) -> clip labels routed there
+  const buses = project.buses ?? [];
+  const { order } = validateRouting(buses.map((b) => ({ id: b.id, targetBusId: b.targetBusId })), project.tracks.map((t) => ({ id: t.id, busId: t.busId })));
 
   const soloed=project.tracks.some(t=>t.solo&&!t.muted);
   for (const track of project.tracks) {
@@ -101,9 +113,26 @@ export function buildMixArgs(project: ProjectMix, outputPath: string): MixPlan {
       if (gainDb !== 0) chain.push(`volume=${gainDb}dB`);
       if (chain.length === 0) chain.push("anull");
       filters.push(`${parts.join("")}${chain.join(",")}[${label}]`);
-      mixLabels.push(`[${label}]`);
+      const dest = track.busId ?? MASTER;
+      byDest.set(dest, [...(byDest.get(dest) ?? []), `[${label}]`]);
     }
   }
+
+  // Buses, leaves first (validateRouting order): sum everything routed to a bus, apply its gain
+  // (muted = silence, which keeps every filter pad connected), and hand the result to its target.
+  const busById = new Map(buses.map((b) => [b.id, b]));
+  for (const id of order) {
+    if (id === MASTER) continue;
+    const ins = byDest.get(id);
+    if (!ins?.length) continue;
+    const bus = busById.get(id)!;
+    const out = `bus_${id.replace(/[^A-Za-z0-9_]/g, "_")}_${filters.length}`;
+    const gain = bus.muted ? "volume=0" : (bus.gainDb ?? 0) !== 0 ? `volume=${bus.gainDb}dB` : "anull";
+    filters.push(`${ins.join("")}amix=inputs=${ins.length}:normalize=0,${gain}[${out}]`);
+    const dest = bus.targetBusId ?? MASTER;
+    byDest.set(dest, [...(byDest.get(dest) ?? []), `[${out}]`]);
+  }
+  mixLabels.push(...(byDest.get(MASTER) ?? []));
 
   if (inputs.length === 0) {
     // Nothing to render — produce a short silent file rather than a fake string.

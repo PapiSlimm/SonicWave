@@ -1,0 +1,4 @@
+# L102.3 — Web MIDI keyboard input (PDF "WebMidiBridge")
+Pattern editor: "Connect MIDI keyboard" lists inputs (no sysex requested), plays the selected instrument live, and "Record" quantises played notes to the step grid at the pattern tempo (metronome click, loops with the pattern, held notes closed on Stop). Notes merge into the pattern (same pitch+step replaced) and still pass `validatePattern` (128-note cap, synthesis budget); a rejected recording leaves the pattern untouched.
+Code: `studio/webmidi.js` (parse, recorder, merge, connect) + dialog wiring in `studio/app.js`. Tests: `tests/studio-webmidi.test.mjs` (5) plus a browser run with an injected fake MIDI device (record, merge, disconnect, no console errors).
+Limits: Chrome/Edge (Web MIDI); needs HTTPS or localhost and the browser's MIDI permission prompt. Not tested with physical hardware. No pitch bend, CC or sustain pedal. Live monitor renders each key press through the existing MIDI synth.

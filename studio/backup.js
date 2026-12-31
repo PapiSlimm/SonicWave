@@ -1,6 +1,7 @@
 import {validateEffects,validateAutomation,usesDSP,assertDSPBudget,activeDSPTracks} from './dsp.js';
 import {validatePattern,patternDuration,patternWork,MIDI_SOURCE} from './synth.js';
-import {id,normalize,MAX_TRACKS,MAX_CLIPS} from './model.js';
+import {id,normalize,MAX_TRACKS,MAX_CLIPS,usesBuses} from './model.js';
+import {validateRouting,isBusId,MAX_BUSES} from './routing.js';
 export const MAX_BACKUP_BYTES=64*1024**2;
 const fail=msg=>{throw Error(msg);};
 const num=(x,min,max)=>Number.isFinite(x)&&x>=min&&x<=max;
@@ -11,6 +12,11 @@ export async function sha256(bytes){return Array.from(new Uint8Array(await crypt
 export function validateBackupState(raw){
  if(!raw||!text(raw.name,100)||!Number.isInteger(raw.bpm)||!num(raw.bpm,40,240)||!num(raw.masterGainDb,-96,18)||![44100,48000,96000].includes(raw.sampleRate)||!Array.isArray(raw.tracks)||raw.tracks.length>MAX_TRACKS)fail('Invalid backup project');
  if(raw.masterEffects!==undefined)validateEffects(raw.masterEffects,true);if(raw.masterAutomation!==undefined)validateAutomation(raw.masterAutomation);
+ if(raw.buses!==undefined){
+  if(!Array.isArray(raw.buses)||raw.buses.length>MAX_BUSES)fail('Invalid backup buses');
+  for(const b of raw.buses)if(!b||!isBusId(b.id)||!text(b.name,60)||!num(b.gainDb,-96,18)||typeof b.muted!=='boolean'||(b.targetBusId!==undefined&&typeof b.targetBusId!=='string'))fail('Invalid backup bus');
+  try{validateRouting(raw.buses,raw.tracks);}catch{fail('Invalid backup routing');}
+ }else if(raw.tracks.some(t=>t&&t.busId!==undefined))fail('Invalid backup routing');
  const tids=new Set(),cids=new Set(),patterns=new Map();let total=0,notes=0,seconds=0,work=0;
  for(const t of raw.tracks){
   if(!t||!text(t.id,128)||tids.has(t.id)||!text(t.name,120)||!num(t.gainDb,-96,18)||!num(t.pan,-1,1)||typeof t.muted!=='boolean'||typeof t.solo!=='boolean'||!Array.isArray(t.clips))fail('Invalid backup track');tids.add(t.id);if(t.effects!==undefined)validateEffects(t.effects);if(t.automation!==undefined)validateAutomation(t.automation);
@@ -22,7 +28,7 @@ export function validateBackupState(raw){
  }
  if(notes>512||seconds>300||work>240)fail('MIDI budget exceeded');
  // Reconstruct allowed fields; no untrusted keys, executable content, URLs, or credentials used.
- const state=normalize(raw);if(usesDSP(state))assertDSPBudget(state,activeDSPTracks(state).flatMap(t=>t.clips).reduce((end,c)=>Math.max(end,c.startTime+c.durationSec),0));return state;
+ const state=normalize(raw);if(usesBuses(state)&&usesDSP(state))fail('Buses cannot be combined with effects or automation');if(usesDSP(state))assertDSPBudget(state,activeDSPTracks(state).flatMap(t=>t.clips).reduce((end,c)=>Math.max(end,c.startTime+c.durationSec),0));return state;
 }
 export async function createBackup(raw,getBlob){
  const state=validateBackupState(raw),assets=[];let size=0;

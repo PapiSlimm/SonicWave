@@ -1,5 +1,7 @@
 import {usesDSP,effectTail,activeDSPTracks,assertDSPBudget} from './dsp.js';
-import {dbGain,projectLength,schedulePlan,clamp,activeTracks} from './model.js';
+import {dbGain,projectLength,schedulePlan,clamp,activeTracks,usesBuses} from './model.js';
+export const BUS_DSP_MESSAGE='Buses cannot be combined with effects or automation yet. Remove the buses or the effects.';
+const assertBusSupport=state=>{if(usesBuses(state)&&usesDSP(state))throw Error(BUS_DSP_MESSAGE);};
 export function wavBytes(buffer){
  const channels=Math.min(2,buffer.numberOfChannels),frames=buffer.length,bits=16,dataLength=frames*channels*2;
  const ab=new ArrayBuffer(44+dataLength);const v=new DataView(ab);const tag=(p,s)=>{for(let i=0;i<s.length;i++)v.setUint8(p+i,s.charCodeAt(i));};
@@ -10,13 +12,16 @@ export function wavBytes(buffer){
 function graph(ctx,state,destination){
  const master=ctx.createGain();master.gain.value=dbGain(state.masterGainDb);master.connect(destination);
  const tracks=new Map();const active=new Set(activeTracks(state).map(t=>t.id));
+ const busNodes=new Map();
+ for(const b of state.buses||[]){const g=ctx.createGain();g.channelCount=2;g.channelCountMode='explicit';g.channelInterpretation='speakers';g.gain.value=b.muted?0:dbGain(b.gainDb);busNodes.set(b.id,g);}
+ for(const b of state.buses||[])busNodes.get(b.id).connect(busNodes.get(b.targetBusId)||master);
  for(const t of state.tracks){
   const input=ctx.createGain();input.channelCount=2;input.channelCountMode='explicit';input.channelInterpretation='speakers';input.gain.value=active.has(t.id)?dbGain(t.gainDb):0;
   const split=ctx.createChannelSplitter(2),left=ctx.createGain(),right=ctx.createGain(),merge=ctx.createChannelMerger(2);
-  left.gain.value=Math.min(1,1-t.pan);right.gain.value=Math.min(1,1+t.pan);input.connect(split);split.connect(left,0);split.connect(right,1);left.connect(merge,0,0);right.connect(merge,0,1);merge.connect(master);
+  left.gain.value=Math.min(1,1-t.pan);right.gain.value=Math.min(1,1+t.pan);input.connect(split);split.connect(left,0);split.connect(right,1);left.connect(merge,0,0);right.connect(merge,0,1);merge.connect(busNodes.get(t.busId)||master);
   tracks.set(t.id,{input,left,right});
  }
- return {master,tracks,disconnect(){master.disconnect();for(const t of tracks.values()){t.input.disconnect();t.left.disconnect();t.right.disconnect();}}};
+ return {master,tracks,disconnect(){master.disconnect();for(const t of tracks.values()){t.input.disconnect();t.left.disconnect();t.right.disconnect();}for(const g of busNodes.values())g.disconnect();}};
 }
 const worklets=new WeakMap();
 async function loadDSP(ctx){
@@ -66,7 +71,7 @@ export class AudioEngine{
  time(){return this.playing?this.position+Math.max(0,this.context().currentTime-this.anchor):this.position;}
  pause(){this.generation++;this.position=this.time();this.playing=false;for(const s of this.sources){try{s.stop();}catch{}try{s.disconnect();}catch{}}this.sources=[];this.graph?.disconnect();this.graph=null;this.analyser?.disconnect();this.analyser=null;}
  stop(){this.pause();this.position=0;}
- async play(state,pos=this.position){this.pause();this.dspError=null;const generation=this.generation,ctx=this.context(),advanced=usesDSP(state);await ctx.resume();
+ async play(state,pos=this.position){assertBusSupport(state);this.pause();this.dspError=null;const generation=this.generation,ctx=this.context(),advanced=usesDSP(state);await ctx.resume();
   if(advanced){const end=projectLength({...state,tracks:activeDSPTracks(state)},this.buffers);assertDSPBudget(state,end,ctx.sampleRate);await loadDSP(ctx);}
   if(generation!==this.generation)return false;
   this.position=clamp(pos,0,this.duration(state));this.anchor=Math.ceil((ctx.currentTime+.05)*ctx.sampleRate)/ctx.sampleRate;
@@ -78,6 +83,7 @@ export class AudioEngine{
   }catch(e){this.pause();throw e;}
  }
  async _renderBuffer(state){
+  assertBusSupport(state);
   const end=projectLength(state,this.buffers);if(end<=0)throw Error('Add audio before exporting');
   const advanced=usesDSP(state),sampleRate=state.sampleRate||48000,dryEnd=advanced?projectLength({...state,tracks:activeDSPTracks(state)},this.buffers):end;
   if(advanced)assertDSPBudget(state,dryEnd,sampleRate);else if(end>180)throw Error('Local export supports sessions up to 3 minutes; use cloud render for longer projects');

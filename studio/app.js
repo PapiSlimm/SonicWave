@@ -5,7 +5,16 @@ import {INSTRUMENTS,MIDI_SOURCE,validatePattern,patternDuration,patternWork,midi
 import {createBackup,readBackup} from './backup.js';
 import {defaultEffects,validateEffects,validateAutomation,usesDSP,assertDSPBudget,activeDSPTracks,LANES,automationValue,setAutomationPoint} from './dsp.js';
 import * as local from './local.js';
-import {blank,newTrack,normalize,History,locate,moveClip,splitClip,trimClip,duplicateClip,clipDuration,projectLength,quantize,formatTime,id,clamp,MAX_CLIPS,MAX_TRACKS,activeTracks} from './model.js';
+import {addBus,updateBus,removeBus,setTrackBus,blank,newTrack,normalize,History,locate,moveClip,splitClip,trimClip,duplicateClip,clipDuration,projectLength,quantize,formatTime,id,clamp,MAX_CLIPS,MAX_TRACKS,activeTracks} from './model.js';
+import {pyramidFor,columnPeaks} from './peaks.js';
+import {createAudioCache} from './opfs-cache.js';
+import {wouldCreateCycle,MAX_BUSES} from './routing.js';
+import {connectMidiInputs,MidiRecorder,mergeNotes} from './webmidi.js';
+import {mountPatcher} from './patcher.js';
+import {projectStats} from './stats.js';
+import {LAYOUTS,normalizeLayout,loadLayout,saveLayout,clampPanel} from './workspaces.js';
+const audioCache=createAudioCache();
+const cloudAudio=(pid,key)=>api.user?.id?audioCache.through(api.user.id,pid+'\n'+key,()=>api.audio(pid,key)):api.audio(pid,key);
 const $=s=>document.getElementById(s),el=(tag,cls,text)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n;};
 const btn=(text,fn,cls='button compact')=>{const b=el('button',cls,text);b.type='button';b.addEventListener('click',fn);return b;};
 const api=new Api(),engine=new AudioEngine(),history=new History();
@@ -60,12 +69,14 @@ async function importFile(file,at=null,precise=false){
 function mimeFor(name){const ext=name.split('.').pop().toLowerCase();return ({wav:'audio/wav',mp3:'audio/mpeg',m4a:'audio/mp4',flac:'audio/flac',ogg:'audio/ogg',webm:'audio/webm'})[ext]||'application/octet-stream';}
 async function files(list){await withBusy(async()=>{for(const file of list)await importFile(file);});}
 function drawWave(canvas,clip,buffer,color){
- const rect=canvas.getBoundingClientRect();const w=Math.max(1,Math.min(1600,Math.round(rect.width*devicePixelRatio))),h=Math.max(1,Math.round(rect.height*devicePixelRatio));canvas.width=w;canvas.height=h;
+ const rect=canvas.getBoundingClientRect();const w=Math.max(1,Math.min(4096,Math.round(rect.width*devicePixelRatio))),h=Math.max(1,Math.round(rect.height*devicePixelRatio));canvas.width=w;canvas.height=h;
  const ctx=canvas.getContext('2d');ctx.clearRect(0,0,w,h);ctx.fillStyle=color;
  if(!buffer){ctx.fillStyle='#946375';ctx.fillText('Audio unavailable',5,h/2);return;}
- const data=buffer.getChannelData(0);const start=Math.floor(clip.sourceOffsetSec*buffer.sampleRate),len=Math.floor(clipDuration(clip,buffer)*buffer.sampleRate);
+ // Exact min/max over every channel from a cached peak pyramid (studio/peaks.js): no transient is skipped.
+ const start=Math.floor(clip.sourceOffsetSec*buffer.sampleRate),len=Math.floor(clipDuration(clip,buffer)*buffer.sampleRate);
  if(!len)return;const mid=h/2;ctx.globalAlpha=.85;ctx.fillRect(0,mid,w,1);
- for(let x=0;x<w;x++){let a=0,b=0;const from=start+Math.floor(x*len/w),to=Math.min(data.length,start+Math.max(Math.floor((x+1)*len/w),Math.floor(x*len/w)+1));const stride=Math.max(1,Math.floor((to-from)/30));for(let i=from;i<to;i+=stride){const s=data[i];if(s>a)a=s;if(s<b)b=s;}ctx.fillRect(x,mid-a*mid,1,Math.max(1,(a-b)*mid));}
+ const {channels,pyramid}=pyramidFor(buffer),{peaks}=columnPeaks(pyramid,channels,start,len,w);
+ for(let x=0;x<w;x++){const lo=Math.min(0,peaks[x*2]),hi=Math.max(0,peaks[x*2+1]);ctx.fillRect(x,mid-Math.min(1,hi)*mid,1,Math.max(1,(Math.min(1,hi)-Math.max(-1,lo))*mid));}
 }
 function seek(sec){if(recording||recordPending)return;const pos=clamp(sec,0,Math.max(0,engine.duration(state)));const was=engine.playing;engine.pause();engine.position=pos;if(was)start(pos).catch(report);updateTransport();}
 function renderTimeline(){
@@ -131,6 +142,59 @@ function renderInspector(){
  field('Track gain (dB)',t.gainDb,'number',v=>updateTrack(t.id,{gainDb:clamp(v,-96,18)}),{min:-96,max:18,step:.5}),field('Stereo balance',t.pan,'number',v=>updateTrack(t.id,{pan:clamp(v,-1,1)}),{min:-1,max:1,step:.05}));
  box.append(btn('Channel effects',()=>effectsDialog(t.id),'button'),btn('Channel automation',()=>automationDialog(t.id),'button'));
  box.append(btn('Remove track',()=>{if(confirm('Remove this track and its clips?')){setState({...state,tracks:state.tracks.filter(x=>x.id!==t.id)});}},'button compact danger-hover'));}
+ if(!f)box.append(busPanel(t));
+}
+let patchView=null;
+function patchDialog(){
+ const host=el('div','patch-host'),bar=el('div','fx-actions');
+ const add=btn('Add bus',()=>{try{setState(addBus(state,'Bus '+((state.buses||[]).length+1)));}catch(e){report(e);}},'button compact');
+ const note=el('p','inspector-note');
+ const sync=()=>{const full=(state.buses||[]).length>=MAX_BUSES,dsp=usesDSP(state);add.disabled=full||dsp;add.title=dsp?'Buses cannot be combined with effects or automation yet':full?'Bus limit reached':'';note.textContent=dsp?'This session has effects or automation: buses are blocked until one of them is removed.':'';};
+ bar.append(add);showDialog('Patch bay',bar,note,host);dialog.classList.add('patch-dialog');
+ patchView=mountPatcher(host,{getState:()=>state,apply:next=>{setState(next);},report});sync();
+ patchView.sync=sync;
+ dialog.addEventListener('close',()=>{patchView?.destroy();patchView=null;},{once:true});
+}
+function statsDialog(){
+ const s=projectStats(state,engine.buffers),box=el('div','stats-box'),grid=el('dl','stats-grid');
+ const kv=[['Tracks',s.tracks],['Clips',s.clips+' ('+s.midiClips+' MIDI)'],['Buses',s.buses],['Length',formatTime(s.lengthSec)+' · '+s.bars.toFixed(1)+' bars at '+s.bpm+' BPM'],['Audio sources',s.sources],['Busiest moment',s.maxConcurrentClips+' clips at once'],['Sample rate',(s.sampleRate/1000)+' kHz'],['WAV export (16-bit)','about '+(s.wavBytes16/1048576).toFixed(1)+' MB']];
+ for(const [k,v] of kv){grid.append(el('dt','',k),el('dd','',String(v)));}
+ const table=el('table','stats-table'),head=el('tr');for(const h of ['Track','Clips','Time','Gain','Peak out'])head.append(el('th','',h));table.append(head);
+ for(const t of s.perTrack){const r=el('tr',t.hot?'hot':'');r.append(el('td','',t.name+(t.muted?' (muted)':'')+(t.solo?' (solo)':'')),el('td','',String(t.clips)),el('td','',formatTime(t.seconds)),el('td','',t.gainDb.toFixed(1)+' dB'),el('td','',t.unknownPeak?'not loaded':t.peakDb===null?'silent':t.peakDb.toFixed(1)+' dB'));table.append(r);}
+ const hints=el('ul','stats-hints');
+ if(s.mayClip)hints.append(el('li','','If every unmuted track peaked at once, the master would reach '+s.worstCasePeakDb.toFixed(1)+' dBFS. Peaks rarely line up, so check the master meter before you export.'));
+ for(const t of s.perTrack){if(t.hot)hints.append(el('li','',t.name+' peaks above 0 dBFS after its gain.'));if(t.empty)hints.append(el('li','',t.name+' has no clips.'));}
+ if(s.missingAudio)hints.append(el('li','',s.missingAudio+' clip(s) have audio that is not loaded, so their peaks are not counted.'));
+ if(!hints.children.length)hints.append(el('li','','No problems found.'));
+ const wrap=el('div','stats-scroll');wrap.append(table);box.append(grid,wrap,hints);showDialog('Project stats',box);dialog.classList.add('stats-dialog');
+}
+const store=(()=>{try{return window.localStorage;}catch{return null;}})();let floatPos=loadLayout(store).pos;
+function placeFloat(){const p=document.querySelector('.inspector');if(!p||document.body.dataset.layout!=='float')return;const r=p.getBoundingClientRect();floatPos=clampPanel(floatPos,{width:innerWidth,height:innerHeight},{width:r.width||262,height:Math.min(r.height||400,innerHeight*.7)});p.style.left=floatPos.x+'px';p.style.top=floatPos.y+'px';p.style.right='auto';p.style.bottom='auto';}
+function applyLayout(name,persist){const n=normalizeLayout(name);document.body.dataset.layout=n;const sel=$('layout');if(sel)sel.value=n;const p=document.querySelector('.inspector');if(n==='float')placeFloat();else if(p){p.style.left=p.style.top=p.style.right=p.style.bottom='';}if(persist)saveLayout(store,n,floatPos);}
+function initLayout(){const sel=$('layout');if(!sel)return;for(const [k,v] of Object.entries(LAYOUTS)){const o=el('option','',v);o.value=k;sel.append(o);}sel.onchange=()=>applyLayout(sel.value,true);
+ const head=document.querySelector('.inspector-head');let drag=null;
+ head.addEventListener('pointerdown',e=>{if(document.body.dataset.layout!=='float'||e.button!==0)return;const p=document.querySelector('.inspector').getBoundingClientRect();drag={dx:e.clientX-p.left,dy:e.clientY-p.top};head.setPointerCapture(e.pointerId);e.preventDefault();});
+ head.addEventListener('pointermove',e=>{if(!drag)return;floatPos={x:e.clientX-drag.dx,y:e.clientY-drag.dy};placeFloat();});
+ const end=()=>{if(!drag)return;drag=null;saveLayout(store,'float',floatPos);};head.addEventListener('pointerup',end);head.addEventListener('pointercancel',end);
+ addEventListener('resize',placeFloat);applyLayout(loadLayout(store).name,false);}
+function busPanel(t){
+ const wrap=el('div','bus-panel'),buses=state.buses||[],act=fn=>{try{setState(fn());}catch(e){report(e);renderInspector();}};
+ const select=(label,value,options,onchange)=>{const f=el('div','field'),l=el('label','',label),sel=el('select');sel.setAttribute('aria-label',label);for(const [v,text] of options){const o=el('option','',text);o.value=v;sel.append(o);}sel.value=value;sel.addEventListener('change',()=>onchange(sel.value));l.append(sel);f.append(l);return f;};
+ wrap.append(el('div','inspector-section','BUSES'));
+ if(t)wrap.append(select('Track output',t.busId||'master',[['master','Master'],...buses.map(b=>[b.id,b.name])],v=>act(()=>setTrackBus(state,t.id,v))));
+ for(const b of buses){
+  const row=el('div','bus-row');
+  row.append(field('Bus name',b.name,'text',v=>act(()=>updateBus(state,b.id,{name:v})),{maxLength:60}),
+   field('Bus gain (dB)',b.gainDb,'number',v=>act(()=>updateBus(state,b.id,{gainDb:v})),{min:-96,max:18,step:.5}),
+   select('Bus output',b.targetBusId||'master',[['master','Master'],...buses.filter(o=>o.id!==b.id&&!wouldCreateCycle(buses,b.id,o.id)).map(o=>[o.id,o.name])],v=>act(()=>updateBus(state,b.id,{targetBusId:v}))));
+  const mute=btn('M',()=>act(()=>updateBus(state,b.id,{muted:!b.muted})),b.muted?'on-mute':'');mute.setAttribute('aria-label','Mute '+b.name);mute.setAttribute('aria-pressed',String(!!b.muted));
+  const del=btn('Remove bus',()=>act(()=>removeBus(state,b.id)),'button compact danger-hover');
+  row.append(mute,del);wrap.append(row);
+ }
+ const add=btn('Add bus',()=>act(()=>addBus(state,'Bus '+(buses.length+1))),'button compact');
+ if(buses.length>=MAX_BUSES||usesDSP(state)){add.disabled=true;add.title=usesDSP(state)?'Buses cannot be combined with effects or automation yet':'Bus limit reached';}
+ wrap.append(add,btn('Open patch bay',()=>patchDialog(),'button compact'));if(buses.length&&usesDSP(state))wrap.append(el('p','inspector-note','This session has effects or automation: playback and export are blocked until the buses or the effects are removed.'));
+ return wrap;
 }
 function renderLibrary(){
  const list=$('library-list');list.replaceChildren();const unique=new Map();for(const t of state.tracks)for(const c of t.clips)if(!c.midi)unique.set(c.src,c.name);
@@ -142,7 +206,7 @@ function renderProjectList(){
 function render(){
  $('session-name').value=state.name;$('bpm').value=state.bpm;{const tn=state.tracks.length,cn=state.tracks.reduce((n,t)=>n+t.clips.length,0);$('track-summary').textContent=tn+(tn===1?' track · ':' tracks · ')+cn+(cn===1?' clip':' clips');}
  $('zoom-label').textContent=Math.round(zoom*100)+'%';$('split').disabled=!selectedClip;$('duplicate').disabled=!selectedClip;$('delete-clip').disabled=!selectedClip;
- renderTimeline();renderMixer();renderInspector();renderLibrary();renderProjectList();syncStatus();updateTransport();
+ renderTimeline();renderMixer();renderInspector();renderLibrary();renderProjectList();syncStatus();updateTransport();if(patchView){patchView.refresh();patchView.sync?.();}
 }
 function updateTransport(){const pos=engine.time(),head=$('playhead');$('time').value=formatTime(pos);if(head)head.style.left=((parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--track-head'))||170)+pos*px)+'px';
  $('play').textContent=engine.playing?'Ⅱ':'▶';$('play').setAttribute('aria-label',engine.playing?'Pause':'Play');$('master-peak').style.width=(engine.meter()*100)+'%';}
@@ -192,7 +256,7 @@ async function openProject(p,quiet=false){
  if(p.mode==='cloud')session={id:p.id,mode:'cloud',version:entry.version,role:entry.role||p.role||'owner'};
  else{if(!entry)entry=await local.createDemo(engine);session={id:p.id,mode:'local',version:0,role:'owner'};try{localStorage.setItem('sw-last-local-project',p.id);}catch{}}
  state=normalize(entry.state||{},entry.name,entry.bpm);selectedTrack=state.tracks[0]?.id??null;selectedClip=state.tracks[0]?.clips[0]?.id??null;dirty=recovered;draftStored=recovered;revision++;
- prepareMidi(state);const unique=[...new Set(state.tracks.flatMap(t=>t.clips.filter(c=>!c.midi).map(c=>c.src)))];let missing=0;for(const key of unique){if(token!==loadToken)return;if(engine.buffers.has(key))continue;try{const b=session.mode==='cloud'?await engine.decode(await api.audio(session.id,key)):await local.loadLocalAudio(key,engine);if(token!==loadToken)return;engine.add(key,b);}catch{missing++;}}
+ prepareMidi(state);const unique=[...new Set(state.tracks.flatMap(t=>t.clips.filter(c=>!c.midi).map(c=>c.src)))];let missing=0;for(const key of unique){if(token!==loadToken)return;if(engine.buffers.has(key))continue;try{const b=session.mode==='cloud'?await engine.decode(await cloudAudio(session.id,key)):await local.loadLocalAudio(key,engine);if(token!==loadToken)return;engine.add(key,b);}catch{missing++;}}
  render();if(!quiet)await refreshProjects().catch(report);message(missing?missing+' audio sources unavailable; re-import or remove them.':recovered?'Recovered local unsaved draft · Save to commit':'Session ready · press Play to listen',missing>0);connectSocket();
 }
 async function saveProject(){
@@ -206,7 +270,7 @@ async function saveProject(){
  }catch(e){if(e.status===409){remoteNotice=true;message('Save conflict — another editor saved. Download session JSON before reopening.',true);}else report(e);return false;}finally{saving=false;syncStatus();}
 }
 function download(blob,name){const url=URL.createObjectURL(blob),a=el('a');a.href=url;a.download=name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),3000);}
-function showDialog(title,...nodes){stopPreview();dialog.classList.remove('midi-dialog','fx-dialog');$('dialog-title').textContent=title;content.replaceChildren(...nodes);if(!dialog.open)dialog.showModal();}
+function showDialog(title,...nodes){stopPreview();dialog.classList.remove('midi-dialog','fx-dialog','patch-dialog','stats-dialog');$('dialog-title').textContent=title;content.replaceChildren(...nodes);if(!dialog.open)dialog.showModal();}
 function dialogError(text){let e=content.querySelector('.dialog-error');if(!e){e=el('p','dialog-error');content.append(e);}e.textContent=text;}
 // MIDI patterns are immutable sources: editing creates a new source key so split,
 // duplicate, undo and redo never accidentally change another clip.
@@ -256,7 +320,37 @@ function midiDialog(forceNew=false){
    stopPreview();if(setState(next)){dialog.close();message('MIDI pattern saved to arrangement');}
   }catch(e){dialogError(errorText(e));}
  },'button primary'));
- showDialog(title,controls,gridHost,status,labels);dialog.classList.add('midi-dialog');draw();
+ // MIDI keyboard: play the instrument live and record into the pattern (quantised to the step grid).
+ const keys=el('div','midi-actions');let connection=null,recorder=null,clickTimer=null,recordBtn=null;
+ const monitor=(pitch,vel)=>{try{const ctx=engine.context();ctx.resume();const src=ctx.createBufferSource();src.buffer=midiBuffer(ctx,{instrument:pattern.instrument,bpm:pattern.bpm,steps:16,notes:[{pitch,step:0,length:2,velocity:vel}]});const g=ctx.createGain();g.gain.value=.8;src.connect(g);g.connect(ctx.destination);src.start();}catch{}};
+ const click=()=>{try{const ctx=engine.context(),o=ctx.createOscillator(),g=ctx.createGain();o.frequency.value=1500;g.gain.setValueAtTime(.12,ctx.currentTime);g.gain.exponentialRampToValueAtTime(.001,ctx.currentTime+.05);o.connect(g);g.connect(ctx.destination);o.start();o.stop(ctx.currentTime+.06);}catch{}};
+ const stopRecording=()=>{
+  clearInterval(clickTimer);clickTimer=null;if(!recorder)return;
+  const recorded=recorder.finish(performance.now());recorder=null;if(recordBtn)recordBtn.textContent='Record';
+  if(!recorded.length){status.textContent='No notes recorded';return;}
+  try{const merged=validatePattern({...pattern,notes:mergeNotes(pattern.notes,recorded)});pattern.notes=merged.notes;draw();status.textContent=recorded.length+' notes recorded · '+pattern.notes.length+' in pattern';}
+  catch(e){status.textContent='Recording not added: '+errorText(e);}
+ };
+ keys.append(btn('Connect MIDI keyboard',async e=>{
+  const button=e.currentTarget;
+  try{
+   if(connection){connection.close();connection=null;button.textContent='Connect MIDI keyboard';if(recordBtn){recordBtn.remove();recordBtn=null;}stopRecording();status.textContent='MIDI keyboard disconnected';return;}
+   connection=await connectMidiInputs((m,time)=>{
+    if(!dialog.open)return;
+    if(m.type==='on'){monitor(m.pitch,m.velocity);recorder?.noteOn(m.pitch,m.velocity,time);}else recorder?.noteOff(m.pitch,time);
+   },{onDevices:names=>{status.textContent=names.length?'MIDI input: '+names.join(', '):'No MIDI keyboard found. Plug one in.';}});
+   button.textContent='Disconnect keyboard';
+   recordBtn=btn('Record',()=>{
+    if(recorder){stopRecording();return;}
+    try{recorder=new MidiRecorder({bpm:pattern.bpm,steps:pattern.steps});}catch(err){status.textContent=errorText(err);return;}
+    stopPreview();engine.context().resume();recorder.start(performance.now());recordBtn.textContent='Stop recording';
+    status.textContent='Recording: play your keyboard. The pattern is '+patternDuration(pattern).toFixed(1)+' s and loops; press Stop to add the notes.';
+    click();clickTimer=setInterval(click,60000/pattern.bpm);
+   },'button');keys.append(recordBtn);
+  }catch(err){status.textContent=errorText(err);}
+ },'button'));
+ dialog.addEventListener('close',()=>{clearInterval(clickTimer);clickTimer=null;recorder=null;connection?.close();connection=null;},{once:true});
+ showDialog(title,controls,gridHost,status,labels,keys);dialog.classList.add('midi-dialog');draw();
 }
 
 function dspTarget(target){
@@ -338,7 +432,7 @@ function automationDialog(target=selectedBus()){
 function accountDialog(register=false){
  if(api.user){const note=el('p','dialog-note','Signed in as '+api.user.email+'. Cloud projects use the configured SonicWave server. Local sessions and files are not uploaded automatically.');
  const again=api.user.emailConfirmed===false?btn('Email my confirmation link',async()=>{again.disabled=true;try{const r=await api.resendConfirmation();message(r.confirmed?'Your email is already confirmed':'Sent to '+api.user.email+'. Check spam too.');}catch(e){dialogError(errorText(e));again.disabled=false;}},'button'):'';
- showDialog('Cloud account',note,btn('Projects',openProjectsDialog,'button'),again,btn('Sign out',()=>{if(busy||saving||recording)return;if(session.mode==='cloud'&&!guardSwitch())return;const wasCloud=session.mode==='cloud';api.signOut();closeSocket();dialog.close();withBusy(async()=>{if(wasCloud)await openProject({id:'demo',mode:'local'});else await refreshProjects();});},'button'));return;}
+ showDialog('Cloud account',note,btn('Projects',openProjectsDialog,'button'),again,btn('Sign out',()=>{if(busy||saving||recording)return;if(session.mode==='cloud'&&!guardSwitch())return;const wasCloud=session.mode==='cloud';audioCache.clear();api.signOut();closeSocket();dialog.close();withBusy(async()=>{if(wasCloud)await openProject({id:'demo',mode:'local'});else await refreshProjects();});},'button'));return;}
  const note=el('p','dialog-note','Sign in to open cloud projects, upload audio, generate AI tracks and share sessions. You can continue working locally without an account.');
  const form=el('form','form-grid'),email=el('input'),pass=el('input');email.type='email';email.required=true;email.autocomplete='email';email.placeholder='you@example.com';pass.type='password';pass.required=true;pass.minLength=8;pass.autocomplete='current-password';pass.placeholder='At least 8 characters';const l1=el('label','','Email');l1.append(email);const l2=el('label','','Password');l2.append(pass);register=register===true;const submit=el('button','button primary');submit.type='submit';const label=()=>{submit.textContent=register?'Create account':'Sign in';toggle.textContent=register?'Already registered? Sign in':'Create an account';pass.autocomplete=register?'new-password':'current-password';};const toggle=btn('',()=>{register=!register;label();},'button');label();
  const forgot=btn('Forgot your password?',async()=>{if(!email.value||!email.checkValidity()){dialogError('Type your email first, then press this again.');return;}forgot.disabled=true;try{await api.forgot(email.value);message('If '+email.value+' has an account, a link is on its way. Check spam too.');}catch(e){dialogError(errorText(e));}finally{forgot.disabled=false;}},'button');
@@ -366,7 +460,7 @@ async function backupCurrent(){
   await withBusy(async()=>{
    message('Building portable project backup…');
    const backup=await createBackup(snapshot,async key=>{
-    if(mode==='cloud')return api.audio(pid,key);
+    if(mode==='cloud')return cloudAudio(pid,key);
     if(key.startsWith('demo:')){const b=engine.buffers.get(key);if(!b)throw Error('Demo source unavailable');return new Blob([wavBytes(b)],{type:'audio/wav'});}
     return local.getAsset(key);
    });
@@ -503,7 +597,7 @@ async function record(){
 $('play').onclick=()=>{if(recording||recordPending)return;if(engine.playing){engine.pause();message('Paused');updateTransport();}else start().catch(report);};$('stop').onclick=()=>{if(recording){recording.recorder.stop();return;}if(recordPending)return;engine.stop();message('Stopped');updateTransport();};$('back').onclick=()=>seek(0);$('loop').onclick=()=>{loop=!loop;$('loop').setAttribute('aria-pressed',String(loop));message(loop?'Loop session enabled':'Loop disabled');};$('record').onclick=()=>record().catch(report);
 $('bpm').onchange=()=>setState({...state,bpm:Math.round(clamp(Number($('bpm').value)||120,40,240))});$('session-name').onchange=()=>setState({...state,name:$('session-name').value.trim().slice(0,100)||'Untitled session'});
 $('save').onclick=()=>saveProject();$('account').onclick=()=>accountDialog();$('export').onclick=exportDialog;$('nav-projects').onclick=$('projects-main').onclick=openProjectsDialog;$('new-project').onclick=openProjectsDialog;$('nav-arrange').onclick=()=>{timeline.parentElement.focus();message('Arrangement');};$('nav-ai').onclick=aiDialog;$('nav-share').onclick=shareDialog;
-$('dialog-close').onclick=()=>dialog.close();dialog.addEventListener('close',stopPreview);$('add-midi').onclick=()=>midiDialog(true);$('nav-midi').onclick=()=>midiDialog();$('nav-setup').onclick=audioSetup;$('nav-effects').onclick=()=>effectsDialog();$('mixer-effects').onclick=()=>effectsDialog();$('mixer-automation').onclick=()=>automationDialog();$('add-track').onclick=addTrack;$('snap').onclick=()=>{snap=!snap;$('snap').classList.toggle('active',snap);$('snap').setAttribute('aria-pressed',String(snap));};$('zoom-out').onclick=()=>{zoom=clamp(zoom/1.25,.25,4);render();};$('zoom-in').onclick=()=>{zoom=clamp(zoom*1.25,.25,4);render();};
+$('dialog-close').onclick=()=>dialog.close();$('nav-stats').onclick=statsDialog;initLayout();dialog.addEventListener('close',stopPreview);$('add-midi').onclick=()=>midiDialog(true);$('nav-midi').onclick=()=>midiDialog();$('nav-setup').onclick=audioSetup;$('nav-effects').onclick=()=>effectsDialog();$('mixer-effects').onclick=()=>effectsDialog();$('mixer-automation').onclick=()=>automationDialog();$('add-track').onclick=addTrack;$('snap').onclick=()=>{snap=!snap;$('snap').classList.toggle('active',snap);$('snap').setAttribute('aria-pressed',String(snap));};$('zoom-out').onclick=()=>{zoom=clamp(zoom/1.25,.25,4);render();};$('zoom-in').onclick=()=>{zoom=clamp(zoom*1.25,.25,4);render();};
 $('split').onclick=()=>{try{const c=locate(state,selectedClip);if(c)setState(splitClip(state,c.clip.id,engine.time(),engine.buffers.get(c.clip.src)));}catch(e){report(e);}};$('duplicate').onclick=()=>{try{const c=locate(state,selectedClip);if(c)setState(duplicateClip(state,c.clip.id,engine.buffers.get(c.clip.src)));}catch(e){report(e);}};$('delete-clip').onclick=()=>{const n=structuredClone(state),f=locate(n,selectedClip);if(f){f.track.clips=f.track.clips.filter(c=>c.id!==selectedClip);selectedClip=null;setState(n);}};
 $('undo').onclick=()=>{const next=history.undo(state);if(next)setState(next,{historyRecord:false});};$('redo').onclick=()=>{const next=history.redo(state);if(next)setState(next,{historyRecord:false});};
 $('toggle-mixer').onclick=()=>{const panel=document.querySelector('.mixer-panel');const collapsed=panel.classList.toggle('collapsed');$('toggle-mixer').textContent=collapsed?'Expand':'Collapse';$('toggle-mixer').setAttribute('aria-expanded',String(!collapsed));};

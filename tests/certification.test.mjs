@@ -82,8 +82,9 @@ test('tampering, traversal, missing artifact, symlink and reused artifact all re
  blocked(await review(m,dir),name);
  m.manual[name].artifact={...orig.artifact,file:'../secret.txt'};blocked(await review(m,dir),name);
  m.manual[name].artifact={...orig.artifact,file:'missing.txt'};blocked(await review(m,dir),name);
- const safe=await put('safe.txt','test safe content');await symlink(join(dir,safe.file),join(dir,'link.txt'));
- m.manual[name].artifact={...safe,file:'link.txt'};blocked(await review(m,dir),name);
+ const safe=await put('safe.txt','test safe content');
+ let linked=true;try{await symlink(join(dir,safe.file),join(dir,'link.txt'))}catch(e){if(e.code!=='EPERM'&&e.code!=='EACCES')throw e;linked=false}/* Windows without Developer Mode cannot create symlinks */
+ if(linked){m.manual[name].artifact={...safe,file:'link.txt'};blocked(await review(m,dir),name)}
  m.manual[name].artifact=m.hardware[0].placement.artifact;blocked(await review(m,dir),name);
 });
 test('missing, failed or unreviewed manual gates never become approved',async t=>{

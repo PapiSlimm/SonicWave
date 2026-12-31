@@ -9,7 +9,7 @@
 <header class="topbar">
  <a class="brand" href="/studio/" aria-label="SonicWave Studio"><span class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span><span>SONIC<span class="brand-wave">WAVE</span><small>STUDIO</small></span></a>
  <div class="header-project"><span class="subtle-label">SESSION</span><input id="session-name" aria-label="Session name" maxlength="100" value="Neon afterhours"><span id="save-status" class="status-chip">Loading studio</span></div>
- <div class="header-actions"><button id="account" class="quiet"><span class="online-dot"></span><span id="account-label">Local workspace</span></button><button id="save" class="button">Save</button><button id="export" class="button primary">Export WAV <span>↗</span></button></div>
+ <div class="header-actions"><select id="layout" class="layout-select" aria-label="Workspace layout" title="Workspace layout"></select><button id="account" class="quiet"><span class="online-dot"></span><span id="account-label">Local workspace</span></button><button id="save" class="button">Save</button><button id="export" class="button primary">Export WAV <span>↗</span></button></div>
 </header>
 <section class="transport" aria-label="Playback controls">
  <div class="transport-group"><button id="back" class="icon-btn" aria-label="Return to start" title="Return to start">|◀</button><button id="play" class="play-button" aria-label="Play" title="Space to play">▶</button><button id="stop" class="icon-btn" aria-label="Stop">■</button><button id="record" class="icon-btn record" aria-label="Record microphone" title="Record microphone"><i></i></button><button id="loop" class="icon-btn" aria-label="Toggle loop" aria-pressed="false" title="Loop session">↻</button></div>
@@ -26,6 +26,7 @@
    <button class="nav-item" id="nav-projects"><span class="nav-symbol">▣</span> Projects</button>
    <button class="nav-item" id="nav-midi"><span class="nav-symbol">♫</span> MIDI / Instruments</button>
    <button class="nav-item" id="nav-effects"><span class="nav-symbol">≋</span> Effects / Mastering</button>
+   <button class="nav-item" id="nav-stats"><span class="nav-symbol">▥</span> Project stats</button>
    <button class="nav-item" id="nav-setup"><span class="nav-symbol">⚙</span> Audio setup</button>
    <button class="nav-item" id="nav-ai"><span class="nav-symbol ai-symbol">✦</span> AI Music</button>
    <button class="nav-item" id="nav-share"><span class="nav-symbol">♧</span> Collaborate</button>

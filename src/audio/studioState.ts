@@ -10,6 +10,7 @@ import { z } from "zod";
 import { classifyClipSource, midiBudgetOk, type MixPolicy } from "./projectMix.ts";
 import { validateEffects, validateAutomation, usesDSP, assertDSPBudget, activeDSPTracks, type Effects, type Automation } from "../../studio/dsp.js";
 import { MIDI_SOURCE, validatePattern, patternDuration, type MidiPattern } from "../../studio/synth.js";
+import { validateRouting } from "../../studio/routing.js";
 
 const finite = z.number().finite();
 const effects = (master = false) => z.custom<Effects>((v) => { try { validateEffects(v, master); return v !== undefined; } catch { return false; } }, "Invalid effect rack").transform((v) => validateEffects(v, master));
@@ -33,8 +34,16 @@ const clip = z.object({
   durationSec: finite.min(0.01).max(3600).optional(),
   midi: midi.optional(),
 });
+const bus = z.object({
+  id: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
+  name: z.string().max(60).optional(),
+  gainDb: finite.min(-96).max(18).optional(),
+  muted: z.boolean().optional(),
+  targetBusId: z.string().max(64).optional(),
+});
 const track = z.object({
   id: z.string().min(1).max(128),
+  busId: z.string().max(64).optional(),
   name: z.string().max(120).optional(),
   color: z.string().max(16).optional(),
   gainDb: finite.min(-96).max(18).optional(),
@@ -53,7 +62,13 @@ const schema = z.object({
   masterAutomation: automation.optional(),
   sampleRate: z.union([z.literal(44100), z.literal(48000), z.literal(96000)]).optional(),
   tracks: z.array(track).max(64),
+  buses: z.array(bus).max(32).optional(),
 }).superRefine((p, ctx) => {
+  // Mix buses: a valid acyclic graph ending at master; not combined with effects/automation (render paths differ).
+  if (p.buses?.length) {
+    try { validateRouting(p.buses, p.tracks); } catch { ctx.addIssue({ code: "custom", message: "invalid_routing" }); }
+    if (usesDSP(p as any)) ctx.addIssue({ code: "custom", message: "buses_dsp_unsupported" });
+  } else if (p.tracks.some((t) => t.busId !== undefined)) ctx.addIssue({ code: "custom", message: "invalid_routing" });
   const clips = p.tracks.flatMap((t) => t.clips);
   if (clips.length > 128) ctx.addIssue({ code: "custom", message: "too_many_clips" });
   if (new Set(p.tracks.map((t) => t.id)).size !== p.tracks.length) ctx.addIssue({ code: "custom", message: "duplicate_track_id" });
