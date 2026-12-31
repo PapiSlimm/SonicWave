@@ -88,7 +88,7 @@ test("checkout.session.completed links the Stripe customer to the uid", async ()
   const { deps } = makeDeps({ linkCustomer: async (u, c, s) => void links.push([u, c, s]) });
   const r = await handleStripeEvent(
     { id: "evt_co", type: "checkout.session.completed",
-      data: { object: { customer: "cus_77", subscription: "sub_77", client_reference_id: "user-77" } } },
+      data: { object: { metadata: { app: "sonicwave" }, customer: "cus_77", subscription: "sub_77", client_reference_id: "user-77" } } },
     deps,
   );
   assert.equal(r.action, "checkout_linked");
@@ -126,4 +126,26 @@ test("OUR subscription whose customer cannot be resolved yet throws so Stripe re
   (ev.data.object as any).metadata = { app: "sonicwave" }; // no uid, not linked
   await assert.rejects(handleStripeEvent(ev, deps), /unresolved_customer/);
   assert.equal(processed.size, 0); // not marked processed -> retry is possible
+});
+
+test("shared Stripe account: another V12 app's sale never touches a SonicWave member and never errors", async () => {
+  const linked: string[] = [];
+  const { deps, entitlements } = makeDeps({ linkCustomer: async (uid) => void linked.push(uid) });
+  entitlements.set("user-1", "PRO");
+  const other = { customer: "cus_1", client_reference_id: "user-1", metadata: { app: "sonicstream", uid: "user-1" } };
+  const items = { data: [{ price: { id: "price_other_app" } }] };
+  for (const [i, e] of ([
+    ["checkout.session.completed", { id: "cs", ...other }],
+    ["checkout.session.completed", { id: "cs", ...other, metadata: {} }],
+    ["customer.subscription.created", { id: "s", status: "active", items, ...other }],
+    ["customer.subscription.updated", { id: "s", status: "active", items, ...other }],
+    ["customer.subscription.deleted", { id: "s", ...other }],
+    ["customer.subscription.updated", { id: "s", status: "active", items, customer: "cus_unknown", metadata: { uid: "user-1" } }],
+  ] as [string, any][]).entries()) {
+    assert.equal((await handleStripeEvent({ id: "o" + i, type: e[0], data: { object: e[1] } }, deps)).action, "not_ours", e[0]);
+  }
+  assert.equal(entitlements.get("user-1"), "PRO"); assert.deepEqual(linked, []);
+  const mine = { ...other, metadata: { app: "sonicwave", uid: "user-1" } };
+  assert.equal((await handleStripeEvent({ id: "m1", type: "checkout.session.completed", data: { object: { id: "cs", ...mine } } }, deps)).action, "checkout_linked");
+  await assert.rejects(handleStripeEvent({ id: "m2", type: "customer.subscription.updated", data: { object: { id: "s", status: "active", items, ...mine } } }, deps), /unmapped_price/);
 });

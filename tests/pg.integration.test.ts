@@ -110,7 +110,7 @@ test("Stripe: checkout link then subscription event persists plan + customer", a
   const store = makeWebhookStore(db);
   const deps: any = { ...store, planForPrice: (p: string) => (p === "price_pro" ? "PRO" : null), logger: { info() {}, warn() {} } };
   await handleStripeEvent({ id: "e1", type: "checkout.session.completed",
-    data: { object: { customer: "cus_A", subscription: "sub_A", client_reference_id: "user-A" } } }, deps);
+    data: { object: { metadata: { app: "sonicwave" }, customer: "cus_A", subscription: "sub_A", client_reference_id: "user-A" } } }, deps);
   await handleStripeEvent({ id: "e2", type: "customer.subscription.created",
     data: { object: { id: "sub_A", customer: "cus_A", status: "active", current_period_end: 123,
       items: { data: [{ price: { id: "price_pro" } }] } } } }, deps);

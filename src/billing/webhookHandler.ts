@@ -83,6 +83,13 @@ export async function handleStripeEvent(event: StripeEventLike, deps: WebhookDep
 
   let action: string | undefined;
 
+  // One Stripe account serves every V12 app, and each app's endpoint receives all of their events.
+  // SonicWave tags everything it creates; another app's tag means the event is none of our business,
+  // even when that app also stores a uid on it.
+  const app = event.data.object?.metadata?.app;
+  const ours = app === "sonicwave";
+  const otherApp = !!app && !ours;
+
   switch (event.type) {
     case "checkout.session.completed":
     case "checkout.session.async_payment_succeeded": {
@@ -97,6 +104,7 @@ export async function handleStripeEvent(event: StripeEventLike, deps: WebhookDep
         break;
       }
       if (event.type !== "checkout.session.completed") { action = "ignored"; break; }
+      if (!ours) { action = "not_ours"; break; }
       const uid = await deps.resolveUid({ customerId: s.customer, clientReferenceId: s.client_reference_id });
       if (uid && s.customer && deps.linkCustomer) {
         // Persist customer <-> uid NOW. Without this, every later subscription
@@ -110,16 +118,16 @@ export async function handleStripeEvent(event: StripeEventLike, deps: WebhookDep
     case "customer.subscription.created":
     case "customer.subscription.updated": {
       const sub = event.data.object;
+      if (otherApp) { action = "not_ours"; break; }
       // The uid travels on the subscription itself (set at checkout creation),
       // so this works even if it arrives before checkout.session.completed.
-      const uid = (typeof sub.metadata?.uid === "string" && sub.metadata.uid)
+      const uid = (ours && typeof sub.metadata?.uid === "string" && sub.metadata.uid)
         || await deps.resolveUid({ customerId: sub.customer });
       const priceId: string | undefined = sub.items?.data?.[0]?.price?.id;
       const nickname: string | undefined = sub.items?.data?.[0]?.price?.nickname;
       if (!uid) {
-        // One Stripe account serves several V12 apps. Ignore other apps' customers;
-        // for ours, fail so Stripe retries once the checkout link exists.
-        if (sub.metadata?.app === "sonicwave") throw new Error(`unresolved_customer:${sub.customer}`);
+        // For ours, fail so Stripe retries once the checkout link exists.
+        if (ours) throw new Error(`unresolved_customer:${sub.customer}`);
         action = "not_ours";
         break;
       }
@@ -143,7 +151,8 @@ export async function handleStripeEvent(event: StripeEventLike, deps: WebhookDep
     }
     case "customer.subscription.deleted": {
       const sub = event.data.object;
-      const uid = (typeof sub.metadata?.uid === "string" && sub.metadata.uid)
+      if (otherApp) { action = "not_ours"; break; }
+      const uid = (ours && typeof sub.metadata?.uid === "string" && sub.metadata.uid)
         || await deps.resolveUid({ customerId: sub.customer });
       if (uid) {
         await deps.setEntitlement(uid, "FREE", {

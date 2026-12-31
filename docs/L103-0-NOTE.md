@@ -8,3 +8,9 @@
 - If fal.ai changes its price, update `ACE_COST_MICROS_PER_SECOND`. The markup follows.
 - Not verified: a real fal.ai song and a real Stripe payment (tests use local stand-ins).
 Tests: `tests/ai-credits.test.ts`. Rollback: revert the code but keep migration 012 in the release, since the runner refuses to start if an applied migration file is missing.
+
+## Stripe connection (31 Dec 2026)
+- Finding: the live Stripe account had no webhook endpoint for SonicWave, so a paid plan would never have been switched on. No purchases existed.
+- Fix: endpoint `we_1UsskxFsYwBnWZ3tm8CyzQsh` -> `https://api.v12sonicwave.com/api/webhooks/stripe` (checkout completed / async succeeded, subscription created / updated / deleted, charge refunded); `STRIPE_WEBHOOK_SECRET` replaced on Render.
+- The Stripe account is shared by every V12 app, so SonicWave now ignores events tagged for another app, and untagged checkouts. Before this it could have linked another app's customer to a SonicWave plan.
+- Not verified yet: a real payment arriving end to end.
