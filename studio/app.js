@@ -509,4 +509,6 @@ window.addEventListener('keydown',e=>{
  if(e.code==='Space'){e.preventDefault();$('play').click();}else if(e.key.toLowerCase()==='s')$('split').click();else if(e.key==='Delete')$('delete-clip').click();
 });
 window.addEventListener('beforeunload',e=>{if(dirty&&(session.mode==='cloud'||!draftStored)){e.preventDefault();e.returnValue='';}});window.addEventListener('resize',()=>renderTimeline());
-withBusy(async()=>{let key='demo';try{key=localStorage.getItem('sw-last-local-project')||'demo';}catch{}try{await openProject({id:key,mode:'local'});}catch(e){if(key==='demo')throw e;await openProject({id:'demo',mode:'local'});}requestAnimationFrame(tick);});
+// Opened from SonicStream: the one-time pass travels in the #fragment, which browsers never send to a server, and is wiped at once.
+const pass=new URLSearchParams(location.hash.slice(1)).get('v12_sso');if(pass)history.replaceState(null,'',location.pathname+location.search);
+withBusy(async()=>{let key='demo';try{key=localStorage.getItem('sw-last-local-project')||'demo';}catch{}try{await openProject({id:key,mode:'local'});}catch(e){if(key==='demo')throw e;await openProject({id:'demo',mode:'local'});}requestAnimationFrame(tick);if(pass)try{await api.handoff(pass);await refreshProjects();syncStatus();message('Signed in as '+api.user.email);}catch(e){message(errorText(e),true);}});

@@ -28,6 +28,7 @@ import { saveRenderReceipt } from "./db/renderReceipts.ts";
 import { canUseProject } from "./db/projectAccess.ts";
 import { createS3StorageFromEnv } from "./storage/s3.ts";
 import { createFeedIntake } from "./ecosystem/v12-feed-intake.ts";
+import { createLinkRoutes, logEcosystemCheck, notifyEcosystem } from "./ecosystem/links.ts";
 import { createMusicGen } from "./ai/musicGen.ts";
 import { makeJwtVerify } from "./middleware/auth.ts";
 import { createAuthRoutes } from "./auth/authRoutes.ts";
@@ -127,12 +128,15 @@ async function main() {
     }
     try {
       const store = makeWebhookStore(db);
-      await handleStripeEvent(event as any, {
+      const result = await handleStripeEvent(event as any, {
         ...store,
         // Exact price-ID -> plan map. Unknown price => null => handler throws => Stripe retries.
         planForPrice: (priceId, nickname) => defaultPlanForPrice(priceId, nickname),
         logger,
       });
+      if (!result.duplicate && event.type === "customer.subscription.created" && result.action?.startsWith("entitlement:") && result.action !== "entitlement:FREE") {
+        notifyEcosystem(logger, "sonicwave.subscription.started", { plan: result.action.slice(12) });
+      }
       res.json({ received: true });
     } catch (err: any) {
       logger.error({ err: err.message }, "Webhook handler error");
@@ -177,7 +181,14 @@ async function main() {
   });
 
   // ── Auth routes (register / login / me — no Google dependency) ─────────────
-  app.use("/api/auth", createAuthRoutes({ db, jwtSecret, logger }));
+  app.use("/api/auth", createAuthRoutes({ db, jwtSecret, logger, onRegistered: () => notifyEcosystem(logger, "sonicwave.member.joined", { via: "sonicwave" }) }));
+
+  // ── V12 links: sign-in from SonicStream, and V12 OS totals ──────────────────
+  app.use("/api/ecosystem/handoff", limit("handoff", 60, 20));
+  app.use("/api/ecosystem", createLinkRoutes({
+    db, jwtSecret, logger,
+    claimOnce: async (id, ttlSec) => (await apiRedis.set(id, "1", "EX", ttlSec, "NX")) === "OK",
+  }));
 
   // ── SonicWave Studio (L100.2) — same origin as the API: no CORS, no token in URLs ──
   mountStudio(app);
@@ -352,6 +363,7 @@ async function main() {
       storage:  "s3-compatible",
       corsOrigins: config.corsOrigins,
     }, "Service ready");
+    void logEcosystemCheck(logger);
   });
 }
 

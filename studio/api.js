@@ -7,6 +7,7 @@ export class Api{
   return raw?response.blob():response.json();
  }
  async authenticate(email,password,register=false){const r=await this.request('/api/auth/'+(register?'register':'login'),{method:'POST',json:{email,password}});this.token=r.token;this.user=r.user;return r.user;}
+ async handoff(token){const r=await this.request('/api/ecosystem/handoff',{method:'POST',json:{token}});this.token=r.token;this.user=r.user;return r.user;}
  signOut(){this.token=null;this.user=null;}
  projects(){return this.request('/api/projects');}
  create(name){return this.request('/api/projects',{method:'POST',json:{name}});}

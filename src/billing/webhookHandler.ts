@@ -119,7 +119,8 @@ export async function handleStripeEvent(event: StripeEventLike, deps: WebhookDep
         }
         await deps.setEntitlement(uid, plan, {
           subscriptionId: sub.id,
-          currentPeriodEnd: sub.current_period_end,
+          // Newer Stripe API versions moved the period from the subscription onto its items.
+          currentPeriodEnd: sub.current_period_end ?? sub.items?.data?.[0]?.current_period_end,
           customerId: sub.customer ? String(sub.customer) : undefined,
         });
         action = `entitlement:${plan}`;
