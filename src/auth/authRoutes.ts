@@ -15,6 +15,8 @@ export interface AuthRoutesDeps {
   db:        Db;
   jwtSecret: string;
   logger:    typeof _logger;
+  /** Called after a new account is saved. */
+  onRegistered?: () => void;
 }
 
 const SALT_ROUNDS = 12;
@@ -29,7 +31,7 @@ export function normalizeEmail(v: unknown): string | null {
 }
 const TOKEN_TTL   = "7d";
 
-export function createAuthRoutes({ db, jwtSecret, logger }: AuthRoutesDeps): Router {
+export function createAuthRoutes({ db, jwtSecret, logger, onRegistered }: AuthRoutesDeps): Router {
   const router = Router();
 
   // ── POST /register ──────────────────────────────────────────────────────────
@@ -68,6 +70,7 @@ export function createAuthRoutes({ db, jwtSecret, logger }: AuthRoutesDeps): Rou
       const token = jwt.sign({ uid: user.id, email: user.email }, jwtSecret, { expiresIn: TOKEN_TTL });
 
       logger.info({ uid: user.id }, "auth: new user registered");
+      onRegistered?.();
       return res.status(201).json({ token, user: { id: user.id, email: user.email, displayName: user.display_name } });
     } catch (err: any) {
       // Unique index users_email_lower_uidx: a concurrent duplicate registration.
