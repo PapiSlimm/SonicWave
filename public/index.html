@@ -77,6 +77,7 @@ button { font: inherit; cursor: pointer; }
 .brand b { font-weight: 800; }
 .nav-links { display: flex; align-items: center; gap: 28px; list-style: none; font-size: .9rem; font-weight: 500; color: var(--ink-2); }
 .nav-links a:hover { color: var(--ink); }
+.hero-poster { display: block; width: min(768px, 100%); height: auto; margin: 0 auto; }
 .stage-note { text-align: center; color: var(--ink-3); font-size: 13px; margin: 8px 16px 0; }
 .btn-pill {
   display: inline-flex; align-items: center; justify-content: center; gap: 10px;
@@ -385,8 +386,7 @@ footer { border-top: 1px solid var(--line); padding: 22px 0 calc(26px + env(safe
 <section class="hero">
   <div class="wrap">
     <div class="logo">
-      <svg viewBox="0 0 230 130" aria-hidden="true"><use href="#mark-bars"/></svg>
-      <div class="wordmark" role="heading" aria-level="2">Sonic<span class="grad-text">Wave</span><sup>™</sup></div>
+      <img class="hero-poster" src="hero-poster.webp" width="783" height="721" alt="SonicWave: Create, Collaborate, Produce, Elevate. The next generation music production platform with a digital audio workstation, collaborative project editing, AI music generation, audio rendering and V12 ecosystem integration." fetchpriority="high" decoding="async">
     </div>
     <p class="tagline"><span>Create</span><span>Collaborate</span><span>Produce</span><span>Elevate</span></p>
 
@@ -436,99 +436,7 @@ footer { border-top: 1px solid var(--line); padding: 22px 0 calc(26px + env(safe
     <svg class="r" viewBox="0 0 560 360" fill="none"><path d="M0 200C120 100 230 300 370 220S520 90 560 120V200C500 170 420 280 320 300S100 240 0 280Z" fill="url(#rb2)"/><path d="M0 150C130 70 240 250 380 180S520 70 560 90" stroke="url(#rb1)" stroke-width="3"/></svg>
   </div>
 
-  <div class="wrap">
-    <div class="stage-wrap" id="stageWrap">
-      <div class="stage" id="stage" role="img" aria-label="SonicWave running on a desktop monitor with the DAW and AI music generation panel, a laptop showing live collaboration, a tablet showing the V12 ecosystem apps, plus headphones, a MIDI keyboard and a phone.">
-        <div class="shadow-floor"></div>
-
-        <!-- Monitor -->
-        <div class="monitor">
-          <div class="bezel">
-            <div class="screen">
-              <div class="daw">
-                <div class="daw-top"><i class="dot"></i><i class="dot"></i><i class="dot"></i><i class="tbtn on"></i><i class="tbtn"></i><i class="tbtn g"></i><i class="tbtn"></i><span class="time">00:32:17</span></div>
-                <div class="tracks" id="tracks"></div>
-                <div class="mixer" id="mixer"></div>
-              </div>
-              <div class="ai">
-                <h4><i></i>AI Music Generation</h4>
-                <div class="prompt">Create a chill hip-hop track with soulful vibes, smooth drums and warm keys.</div>
-                <div class="gen">Generate</div>
-                <div class="chips"><span>Hip Hop</span><span>EDM</span><span>Lo-Fi</span><span>Rock</span><span>Cinematic</span><span>Ambient</span></div>
-                <div class="res">
-                  <div><span class="pl"></span><span><b>Soulful Horizons</b><span class="wv" style="display:block"></span></span><time>2:34</time></div>
-                  <div><span class="pl"></span><span><b>Midnight Drift</b><span class="wv" style="display:block"></span></span><time>2:48</time></div>
-                  <div><span class="pl"></span><span><b>Urban Dreams</b><span class="wv" style="display:block"></span></span><time>2:12</time></div>
-                </div>
-              </div>
-            </div>
-          </div>
-          <div class="neck"></div><div class="foot"></div>
-        </div>
-
-        <!-- Laptop -->
-        <div class="laptop">
-          <div class="lid">
-            <div class="lscreen">
-              <div class="ttl">Project: Midnight Vibes <span>✕</span></div>
-              <div class="live">Live Collaboration</div>
-              <div class="person"><span class="av" style="background:#E0763C">Y</span><span><b>You</b><small>Producer</small></span><em>Online</em></div>
-              <div class="person"><span class="av" style="background:#8B5CF6">A</span><span><b>Beat maker</b><small>Collaborator</small></span><em>Online</em></div>
-              <div class="person"><span class="av" style="background:#2F8BFF">J</span><span><b>Mix engineer</b><small>Collaborator</small></span><em>Online</em></div>
-              <div class="person"><span class="av" style="background:#D946A8">L</span><span><b>Vocalist</b><small>Collaborator</small></span><em>Online</em></div>
-              <hr>
-              <div class="person"><span class="av" style="background:#8B5CF6">A</span><span><b>Beat maker</b><small>Added new vocals</small></span><em class="t">2m ago</em></div>
-              <div class="person"><span class="av" style="background:#2F8BFF">J</span><span><b>Mix engineer</b><small>Updated mix</small></span><em class="t">5m ago</em></div>
-              <div class="msg">Type a message…</div>
-            </div>
-          </div>
-          <div class="base"></div>
-        </div>
-
-        <!-- Tablet -->
-        <div class="tablet">
-          <div class="tscreen">
-            <div class="hd"><i>V12</i><b>V12 Ecosystem</b></div>
-            <p>Your creative universe. Connected.</p>
-            <div class="apps">
-              <div class="app"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M7 18a4.5 4.5 0 01-.5-9A6 6 0 0118 8.5 4.8 4.8 0 0117 18z"/></svg><b>SonicVault</b><small>Storage &amp; Sync</small></div>
-              <div class="app"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M6 4v16M12 4v16M18 4v16"/><circle cx="6" cy="9" r="1.8" fill="currentColor"/><circle cx="12" cy="15" r="1.8" fill="currentColor"/><circle cx="18" cy="8" r="1.8" fill="currentColor"/></svg><b>SonicMixer</b><small>Mix &amp; Master</small></div>
-              <div class="app"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2.5"/><path d="M9 3v3M12 3v3M15 3v3M9 18v3M12 18v3M15 18v3M3 9h3M3 12h3M3 15h3M18 9h3M18 12h3M18 15h3"/></svg><b>SonicAI</b><small>AI Tools</small></div>
-              <div class="app"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="5" width="17" height="12" rx="2"/><path d="M10 9l4.5 2.5L10 14zM8 20h8"/></svg><b>SonicStream</b><small>Video &amp; Visuals</small></div>
-              <div class="app"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4h2.5l2 11h10l2-8H7"/><circle cx="9.5" cy="19" r="1.3"/><circle cx="16.5" cy="19" r="1.3"/></svg><b>SonicMarket</b><small>Plugins &amp; Content</small></div>
-              <div class="app"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M3 12h2.5l2-6 3 12 3-14 3 12 2-4H21"/></svg><b>SonicWave</b><small>DAW</small></div>
-            </div>
-          </div>
-        </div>
-
-        <!-- Headphones -->
-        <svg class="hp" viewBox="0 0 250 230" fill="none" aria-hidden="true">
-          <path d="M38 150C20 60 70 14 125 14s105 46 87 136" stroke="#161B33" stroke-width="16" stroke-linecap="round"/>
-          <path d="M38 150C20 60 70 14 125 14s105 46 87 136" stroke="#2C3566" stroke-width="3" stroke-linecap="round" opacity=".7"/>
-          <ellipse cx="62" cy="158" rx="46" ry="56" fill="#10142B"/>
-          <ellipse cx="68" cy="158" rx="36" ry="46" fill="#0B0F22"/>
-          <circle cx="68" cy="158" r="26" fill="#0E1635" stroke="#35B8FF" stroke-width="2"/>
-          <path d="M52 160h6l3-10 5 22 5-26 4 14h8" stroke="#35B8FF" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
-          <ellipse cx="196" cy="150" rx="40" ry="50" fill="#10142B" transform="rotate(8 196 150)"/>
-          <ellipse cx="192" cy="152" rx="30" ry="40" fill="#0B0F22" transform="rotate(8 192 152)"/>
-        </svg>
-
-        <!-- Keyboard + knob + phone -->
-        <div class="keys">
-          <div class="body"></div>
-          <div class="pads"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
-          <div class="knobs"><i></i><i></i><i></i><i></i></div>
-          <div class="row" id="whiteKeys"></div>
-          <div class="blk" id="blackKeys"></div>
-        </div>
-        <div class="knob"></div>
-        <div class="phone"><i></i></div>
-      </div>
-    </div>
-  </div>
 </section>
-
-<p class="stage-note">Illustration of the SonicWave studio.</p>
 
 <!-- WORKFLOW -->
 <section id="workflow" aria-labelledby="wf-title">
@@ -609,50 +517,5 @@ footer { border-top: 1px solid var(--line); padding: 22px 0 calc(26px + env(safe
   </div>
 </footer>
 
-<script>
-(function () {
-  /* ── DAW mockup data ── */
-  var rows = [
-    ['Drums','Drums',  '#2F8BFF', [[0,22],[24,18],[44,16],[62,18],[82,16]]],
-    ['Bass','Bass',    '#D946EF', [[2,30],[34,26],[62,34]]],
-    ['Keys','Keys',    '#FF8A1F', [[0,16],[18,22],[42,14],[58,20],[80,18]]],
-    ['Synth','Synth',  '#22C55E', [[6,28],[38,20],[60,16],[78,20]]],
-    ['Vocals','Vocals','#8B5CF6', [[10,20],[34,26],[64,30]]],
-    ['FX','FX',        '#06B6D4', [[0,12],[30,14],[56,12],[84,14]]]
-  ];
-  var tr = document.getElementById('tracks');
-  if (tr) {
-    tr.innerHTML = rows.map(function (r) {
-      var clips = r[3].map(function (c) {
-        return '<span class="clip" style="left:' + c[0] + '%;width:' + c[1] + '%;background-color:' + r[2] + '"></span>';
-      }).join('');
-      return '<div class="trow"><div class="tlabel"><i></i><span><b>' + r[0] + '</b><small>' + r[1] + '</small></span></div><div class="tline">' + clips + '</div></div>';
-    }).join('');
-  }
-  var mx = document.getElementById('mixer');
-  if (mx) {
-    var lv = [58,72,44,80,66,52,88,60,74,48,70,64], fd = [40,55,30,62,48,36,66,44,58,34,52,46], h = '';
-    for (var i = 0; i < lv.length; i++) {
-      h += '<div class="ch"><span class="m" style="height:' + lv[i] + '%"></span><span class="f" style="bottom:' + fd[i] + '%"></span></div>';
-    }
-    mx.innerHTML = h;
-  }
-  var wk = document.getElementById('whiteKeys'), bk = document.getElementById('blackKeys');
-  if (wk) { wk.innerHTML = new Array(22).join('<i></i>'); }
-  if (bk) { bk.innerHTML = new Array(22).join('<i></i>'); }
-
-  /* ── scale the fixed-size device stage to its container ── */
-  var wrap = document.getElementById('stageWrap'), stage = document.getElementById('stage');
-  function fit() {
-    if (!wrap || !stage) return;
-    var s = Math.min(1, wrap.clientWidth / 1000);
-    stage.style.transform = 'scale(' + s + ')';
-    wrap.style.height = Math.round(560 * s) + 'px';
-  }
-  fit();
-  window.addEventListener('resize', fit);
-  if (window.ResizeObserver) new ResizeObserver(fit).observe(wrap);
-})();
-</script>
 </body>
 </html>
