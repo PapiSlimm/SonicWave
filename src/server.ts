@@ -28,9 +28,11 @@ import { saveRenderReceipt } from "./db/renderReceipts.ts";
 import { canUseProject } from "./db/projectAccess.ts";
 import { createS3StorageFromEnv } from "./storage/s3.ts";
 import { createFeedIntake } from "./ecosystem/v12-feed-intake.ts";
+import { createLinkRoutes, logEcosystemCheck, notifyEcosystem } from "./ecosystem/links.ts";
 import { createMusicGen } from "./ai/musicGen.ts";
 import { makeJwtVerify } from "./middleware/auth.ts";
 import { createAuthRoutes } from "./auth/authRoutes.ts";
+import { checkMail } from "./auth/mail.ts";
 import { rateLimit, redisRateStore } from "./security/rateLimit.ts";
 import { mergeAndSaveDoc } from "./realtime/docStore.ts";
 import { buildProjectMix } from "./audio/projectMix.ts";
@@ -127,12 +129,15 @@ async function main() {
     }
     try {
       const store = makeWebhookStore(db);
-      await handleStripeEvent(event as any, {
+      const result = await handleStripeEvent(event as any, {
         ...store,
         // Exact price-ID -> plan map. Unknown price => null => handler throws => Stripe retries.
         planForPrice: (priceId, nickname) => defaultPlanForPrice(priceId, nickname),
         logger,
       });
+      if (!result.duplicate && event.type === "customer.subscription.created" && result.action?.startsWith("entitlement:") && result.action !== "entitlement:FREE") {
+        notifyEcosystem(logger, "sonicwave.subscription.started", { plan: result.action.slice(12) });
+      }
       res.json({ received: true });
     } catch (err: any) {
       logger.error({ err: err.message }, "Webhook handler error");
@@ -150,6 +155,8 @@ async function main() {
   app.use("/api/auth/login",    limit("login-ip",    60,   20));
   app.use("/api/auth/login",    limit("login-acct",  900,  8, acct, false));   // per-account brute-force guard
   app.use("/api/auth/register", limit("register-ip", 3600, 10));
+  app.use(["/api/auth/forgot-password", "/api/auth/resend-confirmation"], limit("auth-mail", 3600, 6)); // each one sends an email
+  app.use("/api/auth/reset-password", limit("auth-reset", 900, 10));
   app.use("/api/auth",          limit("auth-all",    60,   60));
   app.use("/api/ai",            limit("ai",          60,   10));
   app.use("/api/upload",        limit("upload",      60,   30));
@@ -177,7 +184,14 @@ async function main() {
   });
 
   // ── Auth routes (register / login / me — no Google dependency) ─────────────
-  app.use("/api/auth", createAuthRoutes({ db, jwtSecret, logger }));
+  app.use("/api/auth", createAuthRoutes({ db, jwtSecret, logger, publicUrl: process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || `http://localhost:${config.port}`, onRegistered: () => notifyEcosystem(logger, "sonicwave.member.joined", { via: "sonicwave" }) }));
+
+  // ── V12 links: sign-in from SonicStream, and V12 OS totals ──────────────────
+  app.use("/api/ecosystem/handoff", limit("handoff", 60, 20));
+  app.use("/api/ecosystem", createLinkRoutes({
+    db, jwtSecret, logger,
+    claimOnce: async (id, ttlSec) => (await apiRedis.set(id, "1", "EX", ttlSec, "NX")) === "OK",
+  }));
 
   // ── SonicWave Studio (L100.2) — same origin as the API: no CORS, no token in URLs ──
   mountStudio(app);
@@ -352,6 +366,8 @@ async function main() {
       storage:  "s3-compatible",
       corsOrigins: config.corsOrigins,
     }, "Service ready");
+    void logEcosystemCheck(logger);
+    void checkMail().then((state) => (state === "OK" ? logger.info : logger.error).call(logger, {}, `[email] ${state}`));
   });
 }
 

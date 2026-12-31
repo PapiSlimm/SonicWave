@@ -1,4 +1,7 @@
 export class ApiError extends Error{constructor(status,error){super(error||'Request failed');this.status=status;}}
+// Staying signed in after a refresh. Storage can be blocked, in which case the sign-in lasts until the page closes.
+const KEY='sw-token';
+const keep=token=>{try{token?localStorage.setItem(KEY,token):localStorage.removeItem(KEY);}catch{}};
 export class Api{
  token=null;user=null;
  async request(path,{method='GET',json,body,headers={},raw=false,signal}={}){
@@ -6,8 +9,14 @@ export class Api{
   if(!response.ok){let error;try{error=(await response.json()).error;}catch{}throw new ApiError(response.status,error);}
   return raw?response.blob():response.json();
  }
- async authenticate(email,password,register=false){const r=await this.request('/api/auth/'+(register?'register':'login'),{method:'POST',json:{email,password}});this.token=r.token;this.user=r.user;return r.user;}
- signOut(){this.token=null;this.user=null;}
+ async authenticate(email,password,register=false){const r=await this.request('/api/auth/'+(register?'register':'login'),{method:'POST',json:{email,password}});this.token=r.token;this.user=r.user;keep(r.token);return{...r.user,founder:r.founder===true};}
+ /** Pick up the last sign-in. An expired or refused one is dropped quietly; a network failure keeps it for next time. */
+ async resume(){let token=null;try{token=localStorage.getItem(KEY);}catch{}if(!token)return null;this.token=token;try{this.user=await this.request('/api/auth/me');}catch(e){this.token=null;if(e.status===401||e.status===404)keep(null);}return this.user;}
+ async handoff(token){const r=await this.request('/api/ecosystem/handoff',{method:'POST',json:{token}});this.token=r.token;this.user=r.user;keep(r.token);return r.user;}
+ resendConfirmation(){return this.request('/api/auth/resend-confirmation',{method:'POST',json:{}});}
+ forgot(email){return this.request('/api/auth/forgot-password',{method:'POST',json:{email}});}
+ reset(token,password){return this.request('/api/auth/reset-password',{method:'POST',json:{token,password}});}
+ signOut(){this.token=null;this.user=null;keep(null);}
  projects(){return this.request('/api/projects');}
  create(name){return this.request('/api/projects',{method:'POST',json:{name}});}
  project(id){return this.request('/api/projects/'+encodeURIComponent(id));}
