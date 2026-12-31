@@ -13,6 +13,9 @@ export class Api{
  /** Pick up the last sign-in. An expired or refused one is dropped quietly; a network failure keeps it for next time. */
  async resume(){let token=null;try{token=localStorage.getItem(KEY);}catch{}if(!token)return null;this.token=token;try{this.user=await this.request('/api/auth/me');}catch(e){this.token=null;if(e.status===401||e.status===404)keep(null);}return this.user;}
  async handoff(token){const r=await this.request('/api/ecosystem/handoff',{method:'POST',json:{token}});this.token=r.token;this.user=r.user;keep(r.token);return r.user;}
+ resendConfirmation(){return this.request('/api/auth/resend-confirmation',{method:'POST',json:{}});}
+ forgot(email){return this.request('/api/auth/forgot-password',{method:'POST',json:{email}});}
+ reset(token,password){return this.request('/api/auth/reset-password',{method:'POST',json:{token,password}});}
  signOut(){this.token=null;this.user=null;keep(null);}
  projects(){return this.request('/api/projects');}
  create(name){return this.request('/api/projects',{method:'POST',json:{name}});}
