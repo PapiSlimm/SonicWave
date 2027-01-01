@@ -1,0 +1,36 @@
+# Security checks: on every change, and weekly for newly published weaknesses.
+name: Security
+on:
+  push: { branches: [main] }
+  pull_request: { branches: [main] }
+  schedule: [{ cron: "23 13 * * 1" }]
+permissions:
+  contents: read
+jobs:
+  dependencies:
+    name: Dependency audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: "22" }
+      - run: npm audit --package-lock-only --audit-level=low
+  secrets:
+    name: Leaked key scan (full history)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - run: node scripts/scan-secrets.mjs
+  code-scan:
+    name: Code scanning
+    runs-on: ubuntu-latest
+    permissions: { contents: read, security-events: write }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: github/codeql-action/init@v3
+        with:
+          languages: javascript-typescript
+          config: |
+            paths-ignore: [tests, dist, studio/vendor]
+      - uses: github/codeql-action/analyze@v3

@@ -116,22 +116,22 @@ export function createLinkRoutes({ db, jwtSecret, logger, claimOnce, env = proce
     if (typeof c.sub !== "string" || !c.sub || typeof c.jti !== "string" || !email || c.email_verified !== true) return res.status(400).json({ error: "handoff_incomplete" });
     try {
       if (!(await claimOnce(`v12:handoff:${c.jti}`, 600))) return res.status(401).json({ error: HANDOFF_ERRORS.bad });
-      const find = async () => (await db.query<{ id: string; email: string; display_name: string | null }>(
-        "SELECT id, email, display_name FROM users WHERE v12_subject = $1", [c.sub])).rows[0];
+      const find = async () => (await db.query<{ id: string; email: string; display_name: string | null; session_version?: number }>(
+        "SELECT id, email, display_name, session_version FROM users WHERE v12_subject = $1", [c.sub])).rows[0];
       let user = await find();
       if (!user) {
         // SonicWave never verifies the emails typed at its own sign-up. Joining an existing account by email alone
         // would let someone register a stranger's address here first and wait for them to arrive.
         const name = typeof c.name === "string" ? c.name.slice(0, 80) : null;
-        const { rows } = await db.query<{ id: string; email: string; display_name: string | null }>(
+        const { rows } = await db.query<{ id: string; email: string; display_name: string | null; session_version?: number }>(
           `INSERT INTO users (email, password_hash, display_name, v12_subject, email_verified_at) VALUES ($1, '!opened-from-sonicstream', $2, $3, now())
-           ON CONFLICT DO NOTHING RETURNING id, email, display_name`, [email, name, c.sub]);
+           ON CONFLICT DO NOTHING RETURNING id, email, display_name, session_version`, [email, name, c.sub]);
         user = rows[0] ?? await find(); // a second tab may have created it first
         if (!user) return res.status(409).json({ error: HANDOFF_ERRORS.link });
         if (rows[0]) await claimFounderSeat(db, user.id).catch(() => false);
         if (rows[0]) notifyEcosystem(logger, "sonicwave.member.joined", { via: "sonicstream" }, env);
       }
-      const token = jwt.sign({ uid: user.id, email: user.email }, jwtSecret, { expiresIn: "7d" });
+      const token = jwt.sign({ uid: user.id, email: user.email, sv: user.session_version ?? 0 }, jwtSecret, { expiresIn: "7d" });
       return res.json({ token, user: { id: user.id, email: user.email, displayName: user.display_name } });
     } catch (err: any) {
       logger.error({ err: err?.message }, "handoff failed");

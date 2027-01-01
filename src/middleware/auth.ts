@@ -51,6 +51,12 @@ export function makeAuthMiddleware(verify: VerifyTokenFn) {
       req.user = await verify(token);
       next();
     } catch (err: any) {
+      // A database outage is not a bad token: 503 keeps the member signed in and lets the client retry.
+      if (err?.code === "SESSION_CHECK_UNAVAILABLE") {
+        logger.error({ component: "auth" }, "auth: session check unavailable");
+        res.status(503).json({ error: "auth_unavailable" });
+        return;
+      }
       logger.warn({ err: err?.message }, "auth: token verification failed");
       res.status(401).json({ error: "invalid_token" });
     }
@@ -61,15 +67,24 @@ export function makeAuthMiddleware(verify: VerifyTokenFn) {
  * makeJwtVerify — factory for self-hosted HS256 JWT verification.
  * Returns a VerifyTokenFn compatible with makeAuthMiddleware.
  *
+ * `currentSession` returns the account's session number, or null when the account is gone.
+ * A password reset raises it, which ends every earlier sign-in (L106.0).
+ *
  * Usage:
  *   const verifyToken = makeJwtVerify(process.env.JWT_SECRET!);
  *   app.use('/api', makeAuthMiddleware(verifyToken));
  */
-export function makeJwtVerify(secret: string): VerifyTokenFn {
+export function makeJwtVerify(secret: string, currentSession?: (uid: string) => Promise<number | null>): VerifyTokenFn {
   return async function verifyJwtToken(token: string): Promise<AuthUser> {
     // Pin the algorithm: never let the token choose how it is verified.
-    const payload = jwt.verify(token, secret, { algorithms: ["HS256"] }) as { uid: string; email?: string };
+    const payload = jwt.verify(token, secret, { algorithms: ["HS256"] }) as { uid: string; email?: string; sv?: number };
     if (!payload?.uid) throw new Error("invalid_jwt_payload");
+    if (currentSession) {
+      let current: number | null;
+      try { current = await currentSession(payload.uid); }
+      catch { throw Object.assign(new Error("session check unavailable"), { code: "SESSION_CHECK_UNAVAILABLE" }); }
+      if (current === null || (payload.sv ?? 0) !== current) throw new Error("session_revoked");
+    }
     return { uid: payload.uid, email: payload.email };
   };
 }

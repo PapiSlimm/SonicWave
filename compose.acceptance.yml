@@ -1,7 +1,9 @@
 # Only for disposable, isolated local/CI testing. No host ports or bind mounts.
 services:
   dpg-sonicwave-test:
-    image: postgres:16-alpine
+    # Self-signed TLS, as on the hosted database: the app refuses a dpg-* host without it.
+    image: postgres:16
+    command: ["postgres", "-c", "ssl=on", "-c", "ssl_cert_file=/etc/ssl/certs/ssl-cert-snakeoil.pem", "-c", "ssl_key_file=/etc/ssl/private/ssl-cert-snakeoil.key"]
     environment:
       POSTGRES_USER: sonicwave
       POSTGRES_PASSWORD: acceptance-test-only
@@ -21,12 +23,12 @@ services:
       retries: 30
     networks: [isolated]
   s3:
-    # Test-only S3 compatible service; allow a reviewed pinned image override.
-    image: ${MINIO_ACCEPTANCE_IMAGE:-minio/minio:latest}
-    command: ["server", "/data"]
+    # Test-only S3 compatible service (Versity Gateway, Apache 2.0); the MinIO images are no longer public.
+    image: ${S3_ACCEPTANCE_IMAGE:-ghcr.io/versity/versitygw:latest}
+    command: ["--port", ":9000", "posix", "/tmp"]
     environment:
-      MINIO_ROOT_USER: sonicwave-test
-      MINIO_ROOT_PASSWORD: sonicwave-test-only-password
+      ROOT_ACCESS_KEY: sonicwave-test
+      ROOT_SECRET_KEY: sonicwave-test-only-password
     networks: [isolated]
   app:
     build:
@@ -36,7 +38,6 @@ services:
       NODE_ENV: production
       PORT: "8080"
       DATABASE_URL: postgres://sonicwave:acceptance-test-only@dpg-sonicwave-test:5432/sonicwave
-      DATABASE_SSL_MODE: disable
       REDIS_URL: redis://redis:6379
       JWT_SECRET: disposable-acceptance-secret-never-for-production
       CORS_ORIGINS: https://sonicwave-acceptance.example.test

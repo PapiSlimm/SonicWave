@@ -1,0 +1,4 @@
+Audio-to-MIDI for SonicWave Studio.
+Basic Pitch 1.0.1 (code and model), Copyright 2022 Spotify AB, Apache License 2.0 (see LICENSE). https://github.com/spotify/basic-pitch-ts
+TensorFlow.js 3.21.0, Copyright Google LLC, Apache License 2.0. https://github.com/tensorflow/tfjs
+Bundled and minified by scripts/build-basic-pitch.mjs. The model files are unmodified.
