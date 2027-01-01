@@ -23,6 +23,8 @@ export interface AuthRoutesDeps {
   logger:    typeof _logger;
   /** Called after a new account is saved. */
   onRegistered?: () => void;
+  /** Called after a password was replaced: every earlier sign-in of this account has just ended. */
+  onSessionsEnded?: (uid: string) => void;
   /** Where this server is reached, for the links in emails. */
   publicUrl?: string;
   send?: (m: Mail) => Promise<void>;
@@ -40,7 +42,7 @@ export function normalizeEmail(v: unknown): string | null {
 }
 const TOKEN_TTL   = "7d";
 
-export function createAuthRoutes({ db, jwtSecret, logger, onRegistered, publicUrl = "", send = sendMail }: AuthRoutesDeps): Router {
+export function createAuthRoutes({ db, jwtSecret, logger, onRegistered, onSessionsEnded, publicUrl = "", send = sendMail }: AuthRoutesDeps): Router {
   const router = Router();
   const base = publicUrl.replace(/\/+$/, "");
   // Secrets of their own, so a link from an email can never be used as a sign-in.
@@ -79,15 +81,15 @@ export function createAuthRoutes({ db, jwtSecret, logger, onRegistered, publicUr
       }
 
       const passwordHash = await bcrypt.hash(password, SALT_ROUNDS);
-      const { rows } = await db.query<{ id: string; email: string; display_name: string | null }>(
+      const { rows } = await db.query<{ id: string; email: string; display_name: string | null; session_version?: number }>(
         `INSERT INTO users (email, password_hash, display_name, created_at)
          VALUES ($1, $2, $3, now())
-         RETURNING id, email, display_name`,
+         RETURNING id, email, display_name, session_version`,
         [email, passwordHash, typeof displayName === "string" ? displayName.slice(0, 80) : null],
       );
       const user = rows[0]!;
 
-      const token = jwt.sign({ uid: user.id, email: user.email }, jwtSecret, { expiresIn: TOKEN_TTL });
+      const token = jwt.sign({ uid: user.id, email: user.email, sv: user.session_version ?? 0 }, jwtSecret, { expiresIn: TOKEN_TTL });
 
       logger.info({ uid: user.id }, "auth: new user registered");
       onRegistered?.();
@@ -113,8 +115,8 @@ export function createAuthRoutes({ db, jwtSecret, logger, onRegistered, publicUr
     }
 
     try {
-      const { rows } = await db.query<{ id: string; email: string; password_hash: string; display_name: string | null }>(
-        "SELECT id, email, password_hash, display_name FROM users WHERE lower(email) = $1",
+      const { rows } = await db.query<{ id: string; email: string; password_hash: string; display_name: string | null; session_version?: number }>(
+        "SELECT id, email, password_hash, display_name, session_version FROM users WHERE lower(email) = $1",
         [email],
       );
       const user = rows[0];
@@ -129,7 +131,7 @@ export function createAuthRoutes({ db, jwtSecret, logger, onRegistered, publicUr
         return res.status(401).json({ error: "invalid_credentials" });
       }
 
-      const token = jwt.sign({ uid: user.id, email: user.email }, jwtSecret, { expiresIn: TOKEN_TTL });
+      const token = jwt.sign({ uid: user.id, email: user.email, sv: user.session_version ?? 0 }, jwtSecret, { expiresIn: TOKEN_TTL });
 
       logger.info({ uid: user.id }, "auth: user logged in");
       return res.json({ token, user: { id: user.id, email: user.email, displayName: user.display_name } });
@@ -153,9 +155,10 @@ export function createAuthRoutes({ db, jwtSecret, logger, onRegistered, publicUr
 
   router.post("/resend-confirmation", async (req: Request, res: Response) => {
     try {
-      const p = jwt.verify(String(req.headers.authorization ?? "").replace(/^Bearer /, ""), jwtSecret, { algorithms: ["HS256"] }) as { uid: string };
-      const { rows } = await db.query<{ id: string; email: string; email_verified_at: string | null }>("SELECT id, email, email_verified_at FROM users WHERE id = $1", [p.uid]);
+      const p = jwt.verify(String(req.headers.authorization ?? "").replace(/^Bearer /, ""), jwtSecret, { algorithms: ["HS256"] }) as { uid: string; sv?: number };
+      const { rows } = await db.query<{ id: string; email: string; email_verified_at: string | null; session_version?: number }>("SELECT id, email, email_verified_at, session_version FROM users WHERE id = $1", [p.uid]);
       if (!rows[0]) return res.status(404).json({ error: "user_not_found" });
+      if ((p.sv ?? 0) !== (rows[0].session_version ?? 0)) return res.status(401).json({ error: "invalid_token" });
       if (rows[0].email_verified_at) return res.json({ sent: false, confirmed: true });
       await sendConfirmation(rows[0]);
       return res.json({ sent: true });
@@ -192,8 +195,9 @@ export function createAuthRoutes({ db, jwtSecret, logger, onRegistered, publicUr
       try { if (!rows[0]) throw new Error("no account"); jwt.verify(token, resetSecret(rows[0].password_hash), { algorithms: ["HS256"] }); }
       catch { return res.status(400).json({ error: "reset_link_expired" }); }
       // The link came by email, so using it also proves the address. The old hash in WHERE keeps it to one use.
-      const done = await db.query("UPDATE users SET password_hash = $2, email_verified_at = COALESCE(email_verified_at, now()) WHERE id = $1 AND password_hash = $3 RETURNING id",
+      const done = await db.query("UPDATE users SET password_hash = $2, session_version = session_version + 1, email_verified_at = COALESCE(email_verified_at, now()) WHERE id = $1 AND password_hash = $3 RETURNING id",
         [rows[0]!.id, await bcrypt.hash(password, SALT_ROUNDS), rows[0]!.password_hash]);
+      if (done.rows.length) onSessionsEnded?.(rows[0]!.id);
       return done.rows.length ? res.json({ ok: true }) : res.status(400).json({ error: "reset_link_expired" });
     } catch (err: any) {
       logger.error({ err: err?.message }, "auth: reset error");
@@ -209,22 +213,23 @@ export function createAuthRoutes({ db, jwtSecret, logger, onRegistered, publicUr
       return res.status(401).json({ error: "missing_token" });
     }
 
-    let payload: { uid: string; email?: string };
+    let payload: { uid: string; email?: string; sv?: number };
     try {
-      payload = jwt.verify(token, jwtSecret) as { uid: string; email?: string };
+      payload = jwt.verify(token, jwtSecret, { algorithms: ["HS256"] }) as { uid: string; email?: string; sv?: number };
     } catch {
       return res.status(401).json({ error: "invalid_token" });
     }
 
     try {
-      const { rows } = await db.query<{ id: string; email: string; display_name: string | null; created_at: string; email_verified_at: string | null }>(
-        "SELECT id, email, display_name, created_at, email_verified_at FROM users WHERE id = $1",
+      const { rows } = await db.query<{ id: string; email: string; display_name: string | null; created_at: string; email_verified_at: string | null; session_version?: number }>(
+        "SELECT id, email, display_name, created_at, email_verified_at, session_version FROM users WHERE id = $1",
         [payload.uid],
       );
       const user = rows[0];
       if (!user) {
         return res.status(404).json({ error: "user_not_found" });
       }
+      if ((payload.sv ?? 0) !== (user.session_version ?? 0)) return res.status(401).json({ error: "invalid_token" });
       return res.json({ id: user.id, email: user.email, displayName: user.display_name, createdAt: user.created_at, emailConfirmed: !!user.email_verified_at });
     } catch (err: any) {
       logger.error({ err: err.message }, "auth: me error");

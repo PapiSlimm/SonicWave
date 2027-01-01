@@ -39,6 +39,7 @@ import { rateLimit, redisRateStore } from "./security/rateLimit.ts";
 import { mergeAndSaveDoc } from "./realtime/docStore.ts";
 import { buildProjectMix } from "./audio/projectMix.ts";
 import { loadMixPolicy } from "./audio/projectPolicy.ts";
+import { securityHeaders } from "./http/securityHeaders.ts";
 import { mountStudio } from "./http/studio.ts";
 import { promises as fsp } from "node:fs";
 import os from "node:os";
@@ -63,7 +64,10 @@ async function main() {
   if (!jwtSecret) {
     throw new Error("[server] JWT_SECRET is not set. Add it to your environment variables.");
   }
-  const verifyToken = makeJwtVerify(jwtSecret);
+  const verifyToken = makeJwtVerify(jwtSecret, async (uid) => {
+    const { rows } = await db.query<{ session_version: number }>("SELECT session_version FROM users WHERE id = $1", [uid]);
+    return rows[0] ? Number(rows[0].session_version) : null;
+  });
 
   const stripe = config.stripeSecretKey ? new Stripe(config.stripeSecretKey) : undefined;
 
@@ -73,6 +77,8 @@ async function main() {
   // Behind Render's proxy: without this req.ip is the proxy for everyone and
   // every rate limit would be shared by all users.
   app.set("trust proxy", 1);
+  app.disable("x-powered-by");
+  app.use(securityHeaders);
   const rlStore = redisRateStore(redis as any);
   const limit = (name: string, windowSec: number, max: number, key?: (r: any) => string, perIp = true) =>
     rateLimit(rlStore, { name, windowSec, max, key, perIp }, logger);
@@ -163,6 +169,7 @@ async function main() {
   app.use("/api/auth",          limit("auth-all",    60,   60));
   app.use("/api/ai",            limit("ai",          60,   10));
   app.use("/api/upload",        limit("upload",      60,   30));
+  app.use("/api/upload",        limit("upload-day",  86400, 300));  // stops one visitor filling the paid storage
   app.use("/api/jobs",          limit("jobs",        60,   30));
   app.use("/api/billing/create-checkout", limit("checkout", 60, 10));
   app.use("/api/billing/ai-credits", limit("ai-credits", 60, 10));
@@ -187,8 +194,13 @@ async function main() {
     }
   });
 
+  // Socket.IO is created further down; routes reach it through this late-bound reference.
+  let ioRef: Server | null = null;
+
   // ── Auth routes (register / login / me — no Google dependency) ─────────────
-  app.use("/api/auth", createAuthRoutes({ db, jwtSecret, logger, publicUrl: process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || `http://localhost:${config.port}`, onRegistered: () => notifyEcosystem(logger, "sonicwave.member.joined", { via: "sonicwave" }) }));
+  app.use("/api/auth", createAuthRoutes({ db, jwtSecret, logger, publicUrl: process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || `http://localhost:${config.port}`, onRegistered: () => notifyEcosystem(logger, "sonicwave.member.joined", { via: "sonicwave" }),
+    // A live editing connection outlives the token check, so it is closed as well.
+    onSessionsEnded: (uid) => { void (async () => { for (const s of (await ioRef?.fetchSockets()) ?? []) if (s.data?.uid === uid) s.disconnect(true); })().catch((err: any) => logger.error({ err: err?.message }, "live connections not closed after password reset")); } }));
 
   // ── V12 links: sign-in from SonicStream, and V12 OS totals ──────────────────
   app.use("/api/ecosystem/handoff", limit("handoff", 60, 20));
@@ -223,8 +235,6 @@ async function main() {
   await audioQueue.setGlobalConcurrency(config.renderGlobalConcurrency);
   const authz      = makeProjectAuthz(db);
 
-  // Socket.IO is created further down; routes reach it through this late-bound reference.
-  let ioRef: Server | null = null;
 
   app.use(createRoutes({
     db,

@@ -8,7 +8,6 @@
  *
  * Endpoints:
  *     POST /events  — signed ecosystem envelopes (V12-Signature, raw body)
- *     GET  /inbox   — most recent accepted events (for the app's feed UI)
  *
  * Contract: the envelope + V12-Signature scheme from the ecosystem contract
  * (same construction as src/ecosystem/v12-webhook.ts — Stripe-style
@@ -83,7 +82,7 @@ export interface FeedIntakeOptions {
   inboxFile?: string;
   /** App-specific ingestion (create feed post, marketplace listing, ...). */
   onEvent?: (env: FeedEnvelope) => void | Promise<void>;
-  /** Max events kept in the in-memory inbox served by GET /inbox. */
+  /** Max events kept in the in-memory inbox (oldest dropped first). */
   inboxLimit?: number;
 }
 
@@ -93,7 +92,7 @@ function envKey(id: string): string {
 
 export function createFeedIntake(opts: FeedIntakeOptions): Router {
   const router = Router();
-  const inboxFile = opts.inboxFile ?? path.join(process.cwd(), 'ecosystem-inbox.jsonl');
+  const inboxFile = opts.inboxFile ?? process.env.ECOSYSTEM_INBOX_FILE ?? path.join(process.cwd(), 'ecosystem-inbox.jsonl');
   const inboxLimit = opts.inboxLimit ?? 200;
   const seen = new Set<string>();
   const inbox: FeedEnvelope[] = [];
@@ -172,9 +171,7 @@ export function createFeedIntake(opts: FeedIntakeOptions): Router {
     }
   });
 
-  router.get('/inbox', (_req: Request, res: Response) => {
-    res.json({ service: opts.serviceId, count: inbox.length, events: [...inbox].reverse() });
-  });
+  // L106.0: GET /inbox is gone. It served every stored message to anyone, with no sign-in.
 
   return router;
 }
