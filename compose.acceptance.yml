@@ -1,7 +1,9 @@
 # Only for disposable, isolated local/CI testing. No host ports or bind mounts.
 services:
   dpg-sonicwave-test:
-    image: postgres:16-alpine
+    # Self-signed TLS, as on the hosted database: the app refuses a dpg-* host without it.
+    image: postgres:16
+    command: ["postgres", "-c", "ssl=on", "-c", "ssl_cert_file=/etc/ssl/certs/ssl-cert-snakeoil.pem", "-c", "ssl_key_file=/etc/ssl/private/ssl-cert-snakeoil.key"]
     environment:
       POSTGRES_USER: sonicwave
       POSTGRES_PASSWORD: acceptance-test-only
@@ -36,7 +38,6 @@ services:
       NODE_ENV: production
       PORT: "8080"
       DATABASE_URL: postgres://sonicwave:acceptance-test-only@dpg-sonicwave-test:5432/sonicwave
-      DATABASE_SSL_MODE: disable
       REDIS_URL: redis://redis:6379
       JWT_SECRET: disposable-acceptance-secret-never-for-production
       CORS_ORIGINS: https://sonicwave-acceptance.example.test
