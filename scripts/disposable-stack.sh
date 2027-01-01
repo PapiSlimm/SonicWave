@@ -17,7 +17,7 @@ cleanup() {
 trap cleanup EXIT
 "${compose[@]}" build app
 "${compose[@]}" up -d --wait --wait-timeout 150 dpg-sonicwave-test redis s3
-# MinIO is on the private network; init the private bucket without exposing it.
+# Test storage is on the private network; init the private bucket without exposing it.
 "${compose[@]}" run --rm --no-deps -T app node --input-type=module - <<'JS'
 import {S3Client,CreateBucketCommand,HeadBucketCommand} from '@aws-sdk/client-s3';
 const s=new S3Client({region:process.env.AWS_REGION,endpoint:process.env.AWS_ENDPOINT_URL,forcePathStyle:true,credentials:{accessKeyId:process.env.AWS_ACCESS_KEY_ID,secretAccessKey:process.env.AWS_SECRET_ACCESS_KEY},maxAttempts:1});
