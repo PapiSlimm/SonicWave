@@ -29,5 +29,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: github/codeql-action/init@v3
-        with: { languages: javascript-typescript }
+        with:
+          languages: javascript-typescript
+          config: |
+            paths-ignore: [tests, dist, studio/vendor]
       - uses: github/codeql-action/analyze@v3

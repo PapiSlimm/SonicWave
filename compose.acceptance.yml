@@ -22,7 +22,7 @@ services:
     networks: [isolated]
   s3:
     # Test-only S3 compatible service; allow a reviewed pinned image override.
-    image: ${MINIO_ACCEPTANCE_IMAGE:-minio/minio:latest}
+    image: ${MINIO_ACCEPTANCE_IMAGE:-quay.io/minio/minio:RELEASE.2025-04-22T22-12-26Z}
     command: ["server", "/data"]
     environment:
       MINIO_ROOT_USER: sonicwave-test
